@@ -1,0 +1,43 @@
+{
+  "schema": "openeco.golden_spec/1.0",
+  "id": "g03_reconvergent_pba",
+  "status": "placeholder",
+  "phases": ["P2", "P5"],
+  "rc_mode": "ZERO",
+  "canonical_units": {
+    "time": "ps",
+    "capacitance": "pF",
+    "resistance": "kOhm",
+    "voltage": "V",
+    "power": "nW",
+    "length": "um",
+    "area": "um^2"
+  },
+  "description": "Hand-solved reconvergent cone where GBA reports a false violation (-35 ps) while exact PBA resolves to +12 ps with single-path slew and CRPR credit.",
+  "target_physics": [
+    "pessimistic GBA arrival/slew merging",
+    "HyperTrace-style single-path slew propagation in PBA",
+    "lowest common clock pin CRPR credit"
+  ],
+  "expected_files": [
+    "design.lib",
+    "design.v",
+    "design.sdc",
+    "expected.json"
+  ],
+  "expected_metrics": {
+    "inst_count": null,
+    "net_count": null,
+    "pin_count": null,
+    "gba_slack_ps": -35.0,
+    "pba_slack_ps": 12.0,
+    "crpr_credit_ps": null
+  },
+  "tolerances": {
+    "tier": "analytical",
+    "stage_delay_pct_max": 0.05,
+    "total_cap_pct_max": 0.01,
+    "slack_pct_max": 0.05,
+    "drv_f1_min": 1.0
+  }
+}

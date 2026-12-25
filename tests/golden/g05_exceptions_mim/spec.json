@@ -1,0 +1,44 @@
+{
+  "schema": "openeco.golden_spec/1.0",
+  "id": "g05_exceptions_mim",
+  "status": "placeholder",
+  "phases": ["P1", "P2", "P3"],
+  "rc_mode": "ZERO",
+  "canonical_units": {
+    "time": "ps",
+    "capacitance": "pF",
+    "resistance": "kOhm",
+    "voltage": "V",
+    "power": "nW",
+    "length": "um",
+    "area": "um^2"
+  },
+  "description": "Hand-solved exception precedence (F+Th+T > F+T > F+Th > Th+T > F/T/Th), case analysis pruning, combinational loop cut (E_COMB_LOOP), and nested MIM policies.",
+  "target_physics": [
+    "set_false_path / set_multicycle_path / set_min_delay / set_max_delay precedence",
+    "set_case_analysis arc pruning",
+    "Tarjan SCC deterministic loop cut with E_COMB_LOOP diagnostic",
+    "nested multiply-instantiated module FORBID / REPLICATE / UNIQUIFY policies"
+  ],
+  "expected_files": [
+    "design.lib",
+    "design.v",
+    "design.sdc",
+    "expected.json"
+  ],
+  "expected_metrics": {
+    "inst_count": null,
+    "net_count": null,
+    "pin_count": null,
+    "loop_cuts_count": null,
+    "mim_groups_count": null,
+    "effective_exception_tags": null
+  },
+  "tolerances": {
+    "tier": "analytical",
+    "stage_delay_pct_max": 0.05,
+    "total_cap_pct_max": 0.01,
+    "slack_pct_max": 0.05,
+    "drv_f1_min": 1.0
+  }
+}

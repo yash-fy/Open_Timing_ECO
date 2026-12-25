@@ -1,0 +1,46 @@
+{
+  "schema": "openeco.golden_spec/1.0",
+  "id": "g04_rc_pi_ceff",
+  "status": "placeholder",
+  "phases": ["P2"],
+  "rc_mode": "SPEF",
+  "canonical_units": {
+    "time": "ps",
+    "capacitance": "pF",
+    "resistance": "kOhm",
+    "voltage": "V",
+    "power": "nW",
+    "length": "um",
+    "area": "um^2"
+  },
+  "description": "Hand-solved O'Brien-Savarino pi-model reduction, resistive shielding Ceff fixed-point iteration, D2M wire delay, PERI slew, and coupling cap accounting.",
+  "target_physics": [
+    "O'Brien-Savarino (y1, y2, y3) -> (C1, R_pi, C2) with lumped fallback guard",
+    "Dartu-Menezes-Pileggi iterative Ceff in [C1, C1 + C2], tol < 0.1%",
+    "D2M 2nd-moment wire delay and PERI/Bakoglu RSS receiver slew",
+    "coupling capacitance handling (total Ctotal for DRC vs Ceff for delay)"
+  ],
+  "expected_files": [
+    "design.lib",
+    "design.v",
+    "design.sdc",
+    "design.spef",
+    "expected.json"
+  ],
+  "expected_metrics": {
+    "pi_c1_pf": null,
+    "pi_r_kohm": null,
+    "pi_c2_pf": null,
+    "ceff_pf": null,
+    "total_cap_pf": null,
+    "d2m_delay_ps": null,
+    "receiver_slew_ps": null
+  },
+  "tolerances": {
+    "tier": "analytical",
+    "stage_delay_pct_max": 0.05,
+    "total_cap_pct_max": 0.01,
+    "slack_pct_max": 0.05,
+    "drv_f1_min": 1.0
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "schema": "openeco.golden_spec/1.0",
+  "id": "g02_fanout_sideload",
+  "status": "placeholder",
+  "phases": ["P2", "P3", "P4"],
+  "rc_mode": "ZERO",
+  "canonical_units": {
+    "time": "ps",
+    "capacitance": "pF",
+    "resistance": "kOhm",
+    "voltage": "V",
+    "power": "nW",
+    "length": "um",
+    "area": "um^2"
+  },
+  "description": "Hand-solved upsize Cin ripple onto predecessor and side-load sibling slowdown (eliminating legacy v1 magic-number gains).",
+  "target_physics": [
+    "input-cap ripple marking predecessor driver dirty in incremental STA",
+    "side-load sibling delay degradation on shared net",
+    "net-positive setup upsize and side-load downsize evaluation",
+    "exact O(cone) undo rollback identity"
+  ],
+  "expected_files": [
+    "design.lib",
+    "design.v",
+    "design.sdc",
+    "expected.json"
+  ],
+  "expected_metrics": {
+    "inst_count": null,
+    "net_count": null,
+    "pin_count": null,
+    "pre_upsize_wns_setup_ps": null,
+    "post_upsize_wns_setup_ps": null,
+    "sibling_delta_delay_ps": null
+  },
+  "tolerances": {
+    "tier": "analytical",
+    "stage_delay_pct_max": 0.05,
+    "total_cap_pct_max": 0.01,
+    "slack_pct_max": 0.05,
+    "drv_f1_min": 1.0
+  }
+}

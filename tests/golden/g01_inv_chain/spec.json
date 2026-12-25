@@ -1,0 +1,44 @@
+{
+  "schema": "openeco.golden_spec/1.0",
+  "id": "g01_inv_chain",
+  "status": "placeholder",
+  "phases": ["P0", "P1", "P2"],
+  "rc_mode": "ZERO",
+  "canonical_units": {
+    "time": "ps",
+    "capacitance": "pF",
+    "resistance": "kOhm",
+    "voltage": "V",
+    "power": "nW",
+    "length": "um",
+    "area": "um^2"
+  },
+  "description": "Hand-solved 2D NLDM bilinear interpolation, 10/90 <-> 20/80 slew trip-point scaling, and setup/hold slack math.",
+  "target_physics": [
+    "2D NLDM bilinear lookup and out-of-bounds extrapolation flag",
+    "slew_norm trip-point scaling (10/90 <-> 20/80) with slew_derate_from_library",
+    "rise/fall input pin capacitance distinction",
+    "setup and hold slack equations"
+  ],
+  "expected_files": [
+    "design.lib",
+    "design.v",
+    "design.sdc",
+    "expected.json"
+  ],
+  "expected_metrics": {
+    "inst_count": null,
+    "net_count": null,
+    "pin_count": null,
+    "wns_setup_ps": null,
+    "wns_hold_ps": null,
+    "stage_delays_ps": null
+  },
+  "tolerances": {
+    "tier": "analytical",
+    "stage_delay_pct_max": 0.05,
+    "total_cap_pct_max": 0.01,
+    "slack_pct_max": 0.05,
+    "drv_f1_min": 1.0
+  }
+}
