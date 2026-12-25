@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.swp
+*.swo
+*.swn
+.pytest_cache/
+*.oedb
+*.oecos
+local_benchmarks/
+proj/
