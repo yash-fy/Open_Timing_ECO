@@ -1,4 +1,4 @@
-# OpenECO
+# Open_Timing_ECO
 
 Standalone, clean-room, permissively licensed (`Apache-2.0 OR MIT`) signoff static timing analysis (STA) and physically-aware Auto-ECO engine.
 
