@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.tcl text eol=lf
+*.py text eol=lf
+*.pdf binary
+*.oedb binary
+*.oecos binary
