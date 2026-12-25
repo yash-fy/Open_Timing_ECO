@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openeco"
 version = "0.0.0"
-description = "Standalone, clean-room signoff STA and Auto-ECO engine"
+description = "Open_Timing_ECO (OpenECO): standalone clean-room signoff STA and Auto-ECO engine"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0 OR MIT"
@@ -20,6 +20,7 @@ dev = [
 ]
 
 [project.scripts]
+ote_shell = "openeco.cli.main:run_repl"
 openeco = "openeco.cli.main:main"
 
 [tool.setuptools.packages.find]

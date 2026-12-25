@@ -4,7 +4,7 @@ Layer: L5 (cli)
 Phase: P3 (expanded early for real-chip inspection on P0-P2 engines)
 Blueprint: OECO-ARCH-001 Part IV-G — openeco/cli/main.py
 
-Original OpenECO `verb_noun` command nomenclature (212 distinct commands):
+Original OpenECO `verb_noun` command nomenclature (218 distinct commands):
 - No Synopsys/PrimeTime signature command names and zero `dmsa` terminology.
 - Uses clean-room Tcl-subset execution (no eval(), no external EDA imports).
 - Every command carries typed SwitchSpec definitions, mutex validation,
@@ -22,13 +22,22 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import importlib.util
 import json
 import math
 import os
+import queue
 import re
 import readline
+import shlex
+import shutil
+import socket
+import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -165,6 +174,7 @@ class CommandSpec:
     switches: tuple[SwitchSpec, ...] = ()
     positionals: tuple[str, ...] = ()
     examples: tuple[str, ...] = ()
+    use_cases: tuple[str, ...] = ()
     see_also: tuple[str, ...] = ()
     implemented: bool = False
     arg_complete: str = ""  # "" | "file" | "cmd" | "inst" | "net" | "pin" | "port" | "cell" | "clk"
@@ -197,22 +207,64 @@ def _sw(
     )
 
 
+_CATEGORY_USE_CASES: dict[str, tuple[str, ...]] = {
+    "shell": (
+        "Interactive exploration, command discovery, scripting, and desktop GUI control.",
+        "Use Tab completion for commands/switches/DB objects and 'help *<kw>*' to search.",
+    ),
+    "io": (
+        "Load clean-room Liberty, Verilog, SDC, SPEF, LEF/DEF inputs or reload .oedb snapshots.",
+        "Pair 'load_lib' -> 'load_netlist -top <mod>' -> 'bind_design' -> 'load_rules'.",
+    ),
+    "query": (
+        "Inspect netlist hierarchy, instances, nets, pins, ports, clocks, and library cells.",
+        "Feed returned object bags into filtering, cone tracing, and property inspection.",
+    ),
+    "timing": (
+        "Run signoff static timing analysis, inspect critical setup/hold paths, and debug delays.",
+        "Follow 'eval_timing' with 'report_timing -max_paths 5' or 'show_summary'.",
+    ),
+    "drc": (
+        "Audit max_cap, max_tran, max_fanout, MPW, and clock-gating electrical violations.",
+        "Run 'eval_drc' before and after ECO edits to confirm closure.",
+    ),
+    "constraints": (
+        "Inspect or apply clocks, exceptions, case values, derates, and I/O timing rules.",
+    ),
+    "layout": (
+        "Inspect physical placement, rows, macros, blockages, and pre-placed spare cells.",
+    ),
+    "views": (
+        "Coordinate multi-corner/multi-mode analysis views during signoff and ECO closure.",
+    ),
+    "audit": (
+        "Verify DB invariants, topology SHA-256 digests, and timing graph loop integrity.",
+    ),
+}
+
+
 def _format_man_page(spec: CommandSpec) -> str:
-    """Render a PrimeTime-style manual page straight from CommandSpec."""
-    lines: list[str] = []
+    """Render a full UNIX/EDA-style manual page straight from CommandSpec."""
+    sep = "=" * 78
+    lines: list[str] = [sep]
     status = "LIVE" if spec.implemented else f"DEFERRED ({spec.phase})"
+    lines.append(f"{spec.name.upper()}({spec.category})             Open_Timing_ECO Manual"
+                 f"             {status}")
+    lines.append(sep)
+    lines.append("")
     lines.append(f"NAME\n    {spec.name} — {spec.description.splitlines()[0]}")
     lines.append("")
-    lines.append(f"SECTION / STATUS\n    {spec.category}  |  Phase: {spec.phase}  |  {status}")
+    lines.append(f"SECTION / STATUS\n    category={spec.category}  |  phase={spec.phase}  |"
+                 f"  status={status}")
     lines.append("")
     lines.append(f"SYNOPSIS\n    {spec.synopsis}")
     lines.append("")
     lines.append("DESCRIPTION")
     for line in spec.description.splitlines():
         lines.append(f"    {line}")
+    lines.append("")
+    lines.append("OPTIONS / SWITCHES")
     if spec.switches:
-        lines.append("")
-        lines.append("SWITCHES")
         for sw in spec.switches:
             if sw.kind == "flag":
                 sig = sw.name
@@ -230,22 +282,45 @@ def _format_man_page(spec: CommandSpec) -> str:
                 tags.append(f"default={sw.default}")
             if sw.mutex_group:
                 tags.append(f"mutex:{sw.mutex_group}")
-            tag_str = f" [{', '.join(tags)}]" if tags else ""
+            tag_str = f"  [{', '.join(tags)}]" if tags else ""
             lines.append(f"    {sig}{tag_str}")
             lines.append(f"        {sw.help}")
+    lines.append("    -help")
+    lines.append("        Print this full manual page without executing the command.")
     if spec.positionals:
         lines.append("")
         lines.append("POSITIONAL ARGUMENTS")
         for pos in spec.positionals:
             lines.append(f"    {pos}")
+    use_cases = spec.use_cases or _CATEGORY_USE_CASES.get(
+        spec.category,
+        ("Part of the Open_Timing_ECO signoff STA and Auto-ECO command workflow.",),
+    )
+    lines.append("")
+    lines.append("USE CASES")
+    for uc in use_cases:
+        lines.append(f"    - {uc}")
     if spec.examples:
         lines.append("")
         lines.append("EXAMPLES")
-        for ex in spec.examples:
-            lines.append(f"    {PROMPT}{ex}")
+        for idx, ex in enumerate(spec.examples, start=1):
+            lines.append(f"    ({idx}) {PROMPT}{ex}")
+    lines.append("")
+    lines.append("ERRORS / DIAGNOSTICS")
+    if spec.implemented:
+        lines.append("    E_CMD_ARG    Invalid switch, missing value, or wrong value type.")
+        lines.append("    E_CMD_MUTEX  Conflicting mutually exclusive switches supplied.")
+        lines.append(
+            "    Unambiguous switch prefixes are accepted (e.g. '-max_p' -> '-max_paths')."
+        )
+    else:
+        lines.append(
+            f"    E_CMD_DEFERRED  Scheduled for {spec.phase}; not yet implemented in this build."
+        )
     if spec.see_also:
         lines.append("")
         lines.append(f"SEE ALSO\n    {', '.join(spec.see_also)}")
+    lines.append(sep)
     return "\n".join(lines)
 
 
@@ -928,6 +1003,22 @@ def _eval_prop_expr(session: ShellSession, kind: str, oid: int, expr: str) -> bo
 
 
 @dataclass
+class _GuiHandle:
+    """Isolated child-process handle keeping libtk/X11 completely out of ote_shell."""
+
+    proc: subprocess.Popen[str]
+    sock_dir: tempfile.TemporaryDirectory[str]
+    sock_path: str
+    server_sock: socket.socket
+    server_thread: threading.Thread
+    notify_queue: queue.Queue[dict[str, Any]]
+    stop_event: threading.Event = field(default_factory=threading.Event)
+
+    def is_alive(self) -> bool:
+        return (not self.stop_event.is_set()) and (self.proc.poll() is None)
+
+
+@dataclass
 class ShellSession:
     """Interactive OpenECO shell session holding live DB, state, docs, and vars."""
 
@@ -956,6 +1047,9 @@ class ShellSession:
     last_output: str = ""
     exit_requested: bool = False
     exit_code: int = 0
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _gui_handle: _GuiHandle | None = field(default=None, repr=False)
+    _layout_overlay: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def emit(self, text: str) -> str:
         self.last_output = text
@@ -1152,9 +1246,62 @@ class ShellSession:
 
             spec = self.registry.get(cmd_name)
             if spec is None:
+                # Built-in directory/shell helpers + transparent Linux command passthrough
+                # so ls, pwd, cd, grep, cat, etc. work identically in terminal and GUI Console.
+                if cmd_name == "pwd":
+                    last = str(Path.cwd())
+                    self.current_dir = Path.cwd()
+                    continue
+                if cmd_name == "cd":
+                    target = (
+                        str(self._subst_word(raw_words[1][0]))
+                        if len(raw_words) > 1
+                        else str(Path.home())
+                    )
+                    new_dir = Path(target).expanduser()
+                    if not new_dir.is_absolute():
+                        new_dir = (self.current_dir / new_dir).resolve()
+                    if not new_dir.is_dir():
+                        raise ShellError("E_OS_CD", f"cd: no such directory: {target}")
+                    os.chdir(new_dir)
+                    self.current_dir = new_dir
+                    last = str(new_dir)
+                    continue
+                if cmd_name == "clear":
+                    last = "__OTE_CLEAR__"
+                    continue
+                if cmd_name.startswith("!") or shutil.which(cmd_name) is not None:
+                    shell_ops = {"|", "||", "&&", ">", ">>", "<", "2>", "2>&1"}
+                    parts_q: list[str] = []
+                    for idx_w, (tok, _sub) in enumerate(raw_words):
+                        w = tok[1:] if (idx_w == 0 and tok.startswith("!")) else tok
+                        if not w:
+                            continue
+                        if (
+                            w in shell_ops
+                            or any(ch in w for ch in ("*", "?", "$"))
+                            or w.startswith("~")
+                        ):
+                            parts_q.append(w)
+                        else:
+                            parts_q.append(shlex.quote(w))
+                    raw_os_cmd = " ".join(parts_q)
+                    if raw_os_cmd:
+                        proc = subprocess.run(
+                            raw_os_cmd,
+                            shell=True,
+                            cwd=str(self.current_dir),
+                            text=True,
+                            capture_output=True,
+                            timeout=30,
+                            check=False,
+                        )
+                        combined = (proc.stdout or "") + (proc.stderr or "")
+                        last = combined.rstrip("\n")
+                        continue
                 raise ShellError(
                     "E_CMD_UNKNOWN",
-                    f"Unknown command '{cmd_name}'. Try 'shell_help' or 'doc_find <kw>'.",
+                    f"Unknown command '{cmd_name}'. Try 'help *<kw>*' or 'man <cmd>'.",
                 )
             if spec.raw_script_cmd:
                 raw_payload = [w for w, _ in raw_words[1:]]
@@ -1302,11 +1449,42 @@ def _query_objects(
 # --- A. Shell / Docs / Config ---
 def _h_doc_page(s: ShellSession, a: ParsedArgs) -> str:
     if not a.positionals:
-        raise ShellError("E_CMD_ARG", "doc_page requires a command name")
-    name = str(a.positionals[0])
+        raise ShellError("E_CMD_ARG", "Usage: man <command>  (or doc_page <command>)")
+    name = str(a.positionals[0]).strip()
     spec = s.registry.get(name)
     if spec is None:
-        raise ShellError("E_CMD_UNKNOWN", f"No manual page for '{name}'")
+        near = [
+            n for n in sorted(s.registry) if name.lower() in n.lower()
+        ][:8]
+        hint = f" Did you mean: {', '.join(near)}?" if near else ""
+        raise ShellError("E_CMD_UNKNOWN", f"No manual page for '{name}'.{hint}")
+    if a.flag("-json"):
+        return json.dumps(
+            {
+                "name": spec.name,
+                "category": spec.category,
+                "phase": spec.phase,
+                "live": spec.implemented,
+                "synopsis": spec.synopsis,
+                "description": spec.description,
+                "switches": [
+                    {
+                        "name": sw.name,
+                        "kind": sw.kind,
+                        "default": sw.default,
+                        "choices": list(sw.choices),
+                        "help": sw.help,
+                    }
+                    for sw in spec.switches
+                ],
+                "use_cases": list(
+                    spec.use_cases or _CATEGORY_USE_CASES.get(spec.category, ())
+                ),
+                "examples": list(spec.examples),
+                "see_also": list(spec.see_also),
+            },
+            indent=2,
+        )
     return _format_man_page(spec)
 
 
@@ -1367,30 +1545,114 @@ def _h_doc_export(s: ShellSession, a: ParsedArgs) -> str:
     return f"Exported {len(s.registry)} manual pages to {out_dir}"
 
 
+def _help_keyword_stems(raw_pat: str) -> list[str]:
+    kw = raw_pat.strip().strip("*?").lower()
+    if not kw:
+        return []
+    stems = [kw]
+    # Handle common plural searches like `help *nets*`, `help *paths*`, `help *clocks*`.
+    if kw.endswith("ies") and len(kw) > 4:
+        stems.append(kw[:-3] + "y")
+    elif kw.endswith("es") and len(kw) > 4 and kw[:-2].endswith(("s", "x", "z", "ch", "sh")):
+        stems.append(kw[:-2])
+    elif kw.endswith("s") and len(kw) >= 4 and not kw.endswith("ss"):
+        stems.append(kw[:-1])
+    return stems
+
+
 def _h_shell_help(s: ShellSession, a: ParsedArgs) -> str:
-    pat = str(a.positionals[0]) if a.positionals else "*"
-    specs = [
+    all_specs = sorted(s.registry.values(), key=lambda x: x.name)
+    phase_f = a.get("-phase")
+    sec_f = a.get("-section")
+    only_live = a.flag("-live")
+    pool = [
         sp
-        for sp in sorted(s.registry.values(), key=lambda x: x.name)
-        if fnmatch.fnmatchcase(sp.name, pat)
+        for sp in all_specs
+        if (not only_live or sp.implemented)
+        and (not phase_f or sp.phase == phase_f)
+        and (not sec_f or str(sec_f).lower() in sp.category.lower())
     ]
-    if not a.flag("-all") and not a.positionals:
+
+    if not a.positionals and not a.flag("-all"):
         by_cat: dict[str, list[str]] = {}
-        for sp in specs:
+        for sp in pool:
             by_cat.setdefault(sp.category, []).append(sp.name)
         lines = [
-            f"OpenECO {__version__} ({len(s.registry)} commands). "
-            "Use 'doc_page <cmd>', 'doc_find <kw>', or Tab completion."
+            f"Open_Timing_ECO {__version__} ({len(s.registry)} commands). "
+            "Try: help *nets* | help *path* | man report_timing | run_gui | stop_gui"
         ]
         for cat in sorted(by_cat):
             lines.append(f"\n[{cat}] ({len(by_cat[cat])})")
             lines.append("  " + ", ".join(by_cat[cat]))
         return "\n".join(lines)
-    return "\n".join(
-        f"{sp.name:24s} [{sp.phase}{' LIVE' if sp.implemented else ' DEF '}] "
-        f"{sp.description.splitlines()[0]}"
-        for sp in specs
+
+    raw_pat = str(a.positionals[0]).strip() if a.positionals else "*"
+    pat_lc = raw_pat.lower()
+
+    # Exact command lookup prints compact synopsis + switches card.
+    if "*" not in raw_pat and "?" not in raw_pat and pat_lc in s.registry:
+        sp = s.registry[pat_lc]
+        sw_list = ", ".join(sw.name for sw in sp.switches) or "(none)"
+        return (
+            f"{sp.name} [{sp.phase} {'LIVE' if sp.implemented else 'DEFERRED'}]\n"
+            f"  Synopsis : {sp.synopsis}\n"
+            f"  Summary  : {sp.description.splitlines()[0]}\n"
+            f"  Switches : {sw_list}\n"
+            f"  Full doc : man {sp.name}"
+        )
+
+    stems = _help_keyword_stems(raw_pat)
+    has_glob = "*" in raw_pat or "?" in raw_pat
+    search_desc = a.flag("-desc")
+
+    exact_hits = [
+        sp
+        for sp in pool
+        if (fnmatch.fnmatchcase(sp.name.lower(), pat_lc) if has_glob else pat_lc in sp.name.lower())
+    ]
+    used_stem_note = ""
+    if not exact_hits and has_glob and len(stems) > 1:
+        stem_pat = f"*{stems[1]}*"
+        stem_hits = [sp for sp in pool if fnmatch.fnmatchcase(sp.name.lower(), stem_pat)]
+        if stem_hits:
+            exact_hits = stem_hits
+            used_stem_note = f" (no exact match for '{raw_pat}'; name matches for '{stem_pat}')"
+
+    def _fmt(sp: CommandSpec) -> str:
+        st_lbl = "LIVE" if sp.implemented else "DEF "
+        return f"  {sp.name:24s} [{sp.phase} {st_lbl}] {sp.description.splitlines()[0]}"
+
+    out: list[str] = []
+    if exact_hits:
+        out.append(f"Matching commands for '{raw_pat}' ({len(exact_hits)}){used_stem_note}:")
+        out.extend(_fmt(sp) for sp in exact_hits)
+
+    if search_desc and stems:
+        seen_names = {sp.name for sp in exact_hits}
+        desc_hits = [
+            sp
+            for sp in pool
+            if sp.name not in seen_names
+            and any(
+                st in " ".join((sp.category, sp.synopsis, sp.description)).lower()
+                for st in stems
+            )
+        ]
+        if desc_hits:
+            if out:
+                out.append("")
+            out.append(f"Description matches for '{raw_pat}' ({len(desc_hits)}):")
+            out.extend(_fmt(sp) for sp in desc_hits)
+
+    if not out:
+        return (
+            f"No command names matching '{raw_pat}'. "
+            "Try 'help -desc <keyword>' or 'doc_find <keyword>'."
+        )
+    out.append(
+        "\nTip: run 'man <command>' for full description, switches, use cases, and examples."
     )
+    return "\n".join(out)
 
 
 def _h_shell_ver(s: ShellSession, a: ParsedArgs) -> str:
@@ -1746,20 +2008,531 @@ def _h_load_rc(s: ShellSession, a: ParsedArgs) -> str:
     )
 
 
+_GDS_LAYER_PALETTE: tuple[str, ...] = (
+    "#00FF66", "#22C55E", "#4ADE80", "#86EFAC", "#10B981", "#14B8A6",
+    "#2DD4BF", "#5EEAD4", "#FFFFFF", "#D1FAE5", "#34D399", "#059669",
+    "#A7F3D0", "#6EE7B7", "#16A34A", "#15803D",
+)
+
+
+def _layer_color_for(name: str, idx: int = 0) -> str:
+    low = name.lower()
+    if "metal1" in low or low in ("m1", "l68/d20"):
+        return "#22C55E"
+    if "metal2" in low or low in ("m2", "l69/d20"):
+        return "#2DD4BF"
+    if "metal3" in low or low in ("m3", "l70/d20"):
+        return "#86EFAC"
+    if "metal4" in low or low in ("m4", "l71/d20"):
+        return "#4ADE80"
+    if "via" in low:
+        return "#FFFFFF"
+    return _GDS_LAYER_PALETTE[idx % len(_GDS_LAYER_PALETTE)]
+
+
+def _parse_lef_preview(path: str | Path) -> dict[str, Any]:
+    """Parse all LEF macros (SIZE, SYM, PIN/OBS shapes, layers) for Layout preview."""
+    p = Path(path)
+    macros: list[dict[str, Any]] = []
+    layers: set[str] = set()
+    cur_name: str | None = None
+    cur_w = 0.0
+    cur_h = 0.0
+    cur_pins = 0
+    cur_obs = 0
+    cur_layer = ""
+    in_obs = False
+    in_pin = False
+    in_propdefs = False
+    pin_shapes: list[tuple[str, float, float, float, float]] = []
+    obs_shapes: list[tuple[float, float, float, float]] = []
+
+    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        toks = line.replace(";", " ; ").split()
+        head = toks[0].upper()
+        if in_propdefs:
+            if head == "END" and len(toks) >= 2 and toks[1].upper() == "PROPERTYDEFINITIONS":
+                in_propdefs = False
+            continue
+        if cur_name is None:
+            if head == "PROPERTYDEFINITIONS":
+                in_propdefs = True
+            elif head == "MACRO" and len(toks) >= 2:
+                cur_name = toks[1]
+                cur_w = 0.0
+                cur_h = 0.0
+                cur_pins = 0
+                cur_obs = 0
+                cur_layer = ""
+                in_obs = False
+                in_pin = False
+                pin_shapes = []
+                obs_shapes = []
+            continue
+
+        if head == "SIZE" and len(toks) >= 4 and toks[2].upper() == "BY":
+            try:
+                cur_w = float(toks[1])
+                cur_h = float(toks[3])
+            except ValueError:
+                cur_w = cur_h = 0.0
+        elif head == "PIN" and len(toks) >= 2:
+            cur_pins += 1
+            in_pin = True
+            in_obs = False
+        elif head == "OBS":
+            in_obs = True
+            in_pin = False
+        elif head == "LAYER" and len(toks) >= 2:
+            cur_layer = toks[1]
+            layers.add(cur_layer)
+        elif head == "RECT" and len(toks) >= 5:
+            try:
+                x0, y0, x1, y1 = (
+                    float(toks[1]), float(toks[2]), float(toks[3]), float(toks[4])
+                )
+                if in_obs:
+                    cur_obs += 1
+                    if len(obs_shapes) < 12:
+                        obs_shapes.append((x0, y0, x1, y1))
+                elif in_pin and len(pin_shapes) < 16:
+                    pin_shapes.append((cur_layer or "Metal1", x0, y0, x1, y1))
+            except ValueError:
+                continue
+        elif head == "POLYGON" and len(toks) >= 7:
+            try:
+                nums = [float(v) for v in toks[1:] if v != ";"]
+                if len(nums) >= 6:
+                    xs = nums[0::2]
+                    ys = nums[1::2]
+                    box = (min(xs), min(ys), max(xs), max(ys))
+                    if in_obs:
+                        cur_obs += 1
+                        if len(obs_shapes) < 12:
+                            obs_shapes.append(box)
+                    elif in_pin and len(pin_shapes) < 16:
+                        pin_shapes.append((cur_layer or "Metal1", *box))
+            except ValueError:
+                continue
+        elif head == "END":
+            if len(toks) >= 2 and toks[1] == cur_name:
+                if cur_w > 0.0 and cur_h > 0.0:
+                    macros.append(
+                        {
+                            "name": cur_name,
+                            "w": cur_w,
+                            "h": cur_h,
+                            "pins": cur_pins,
+                            "obs": cur_obs,
+                            "pin_shapes": pin_shapes,
+                            "obs_shapes": obs_shapes,
+                        }
+                    )
+                cur_name = None
+                in_obs = False
+                in_pin = False
+            elif in_obs and len(toks) == 1:
+                in_obs = False
+    return {"path": str(p), "macros": macros, "layers": sorted(layers)}
+
+
+def _parse_def_preview(
+    path: str | Path, macro_sizes: dict[str, tuple[float, float]] | None = None
+) -> dict[str, Any]:
+    """Parse standalone DEF geometry (DIEAREA, ROWS, TRACKS, COMPONENTS, PINS, NET count)."""
+    p = Path(path)
+    msizes = macro_sizes or {}
+    dbu = 1000.0
+    die_box: tuple[float, float, float, float] | None = None
+    rows: list[tuple[float, float, float, float]] = []
+    tracks: list[dict[str, Any]] = []
+    comps: list[dict[str, Any]] = []
+    pins: list[dict[str, Any]] = []
+    layers: set[str] = set()
+    net_count = 0
+
+    text = p.read_text(encoding="utf-8", errors="replace")
+    # Reassemble DEF semicolon-terminated statements cleanly
+    section = ""
+    buf: list[str] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("END ") and ";" not in line:
+            section = ""
+            buf.clear()
+            continue
+        buf.append(line)
+        if not line.endswith(";"):
+            continue
+        stmt = " ".join(buf)
+        buf.clear()
+        stmt = stmt.replace("(", " ( ").replace(")", " ) ").replace(";", " ")
+        toks = stmt.split()
+        if not toks:
+            continue
+        head = toks[0].upper()
+        if not section:
+            if head == "UNITS" and len(toks) >= 4 and toks[2].upper() == "MICRONS":
+                try:
+                    dbu = float(toks[3])
+                except ValueError:
+                    dbu = 1000.0
+            elif head == "DIEAREA":
+                nums = [t for t in toks if t not in ("DIEAREA", "(", ")")]
+                if len(nums) >= 4:
+                    try:
+                        xs = [float(nums[i]) / dbu for i in range(0, len(nums) - 1, 2)]
+                        ys = [float(nums[i + 1]) / dbu for i in range(0, len(nums) - 1, 2)]
+                        die_box = (min(xs), min(ys), max(xs), max(ys))
+                    except ValueError:
+                        die_box = None
+            elif head == "ROW" and len(toks) >= 13:
+                try:
+                    rx0 = float(toks[3]) / dbu
+                    ry0 = float(toks[4]) / dbu
+                    nx = int(toks[7])
+                    sx = float(toks[11]) / dbu
+                    rw = max(sx * nx, 0.1)
+                    rh = 1.71
+                    rows.append((rx0, ry0, rx0 + rw, ry0 + rh))
+                except (ValueError, IndexError):
+                    continue
+            elif head == "TRACKS" and len(toks) >= 8:
+                try:
+                    ori = toks[1].upper()
+                    start = float(toks[2]) / dbu
+                    count = int(toks[4])
+                    step = float(toks[6]) / dbu
+                    lname = toks[8] if len(toks) >= 9 else "metal"
+                    layers.add(lname)
+                    tracks.append(
+                        {"orient": ori, "start": start, "count": count,
+                         "step": step, "layer": lname}
+                    )
+                except (ValueError, IndexError):
+                    continue
+            elif head == "COMPONENTS":
+                section = "COMPONENTS"
+            elif head == "PINS":
+                section = "PINS"
+            elif head == "NETS":
+                section = "NETS"
+            continue
+
+        if section == "COMPONENTS" and toks[0] == "-" and len(toks) >= 3:
+            cname, master = toks[1], toks[2]
+            status = "UNPLACED"
+            cx, cy = math.nan, math.nan
+            for kw in ("PLACED", "FIXED", "COVER", "UNPLACED"):
+                if kw in toks:
+                    idx = toks.index(kw)
+                    status = kw
+                    if idx + 4 < len(toks) and toks[idx + 1] == "(" and toks[idx + 4] == ")":
+                        try:
+                            cx = float(toks[idx + 2]) / dbu
+                            cy = float(toks[idx + 3]) / dbu
+                        except ValueError:
+                            cx, cy = math.nan, math.nan
+                    break
+            if math.isfinite(cx) and math.isfinite(cy):
+                mw, mh = msizes.get(master, (3.2, 1.71))
+                m_up = master.upper()
+                is_seq = m_up.startswith(("DFF", "SDFF", "LAT", "TLAT"))
+                is_fill = m_up.startswith(("FILL", "DCAP", "DECAP", "TAP"))
+                comps.append(
+                    {
+                        "name": cname, "master": master, "status": status,
+                        "x0": cx, "y0": cy, "x1": cx + mw, "y1": cy + mh,
+                        "is_seq": is_seq, "is_fill": is_fill,
+                    }
+                )
+        elif section == "PINS" and toks[0] == "-" and len(toks) >= 2:
+            pname = toks[1]
+            pdir = "INPUT"
+            lname = "metal1"
+            px, py = math.nan, math.nan
+            if "DIRECTION" in toks:
+                di = toks.index("DIRECTION")
+                if di + 1 < len(toks):
+                    pdir = toks[di + 1].upper()
+            if "LAYER" in toks:
+                li = toks.index("LAYER")
+                if li + 1 < len(toks):
+                    lname = toks[li + 1]
+                    layers.add(lname)
+            for kw in ("FIXED", "PLACED", "COVER"):
+                if kw in toks:
+                    pi = toks.index(kw)
+                    if pi + 4 < len(toks) and toks[pi + 1] == "(" and toks[pi + 4] == ")":
+                        try:
+                            px = float(toks[pi + 2]) / dbu
+                            py = float(toks[pi + 3]) / dbu
+                        except ValueError:
+                            px, py = math.nan, math.nan
+                    break
+            if math.isfinite(px) and math.isfinite(py):
+                pins.append(
+                    {"name": pname, "dir": pdir, "layer": lname, "x": px, "y": py}
+                )
+        elif section == "NETS" and toks[0] == "-":
+            net_count += 1
+
+    # Infer actual row height from row spacing if multiple rows exist.
+    if len(rows) >= 2:
+        ys_sorted = sorted({round(r[1], 4) for r in rows})
+        if len(ys_sorted) >= 2:
+            rh_est = min(ys_sorted[i + 1] - ys_sorted[i] for i in range(len(ys_sorted) - 1))
+            if 0.1 < rh_est < 100.0:
+                rows = [(r[0], r[1], r[2], r[1] + rh_est) for r in rows]
+
+    return {
+        "path": str(p),
+        "dbu": dbu,
+        "die_box": die_box,
+        "rows": rows,
+        "tracks": tracks,
+        "comps": comps,
+        "pins": pins,
+        "net_count": net_count,
+        "layers": sorted(layers),
+    }
+
+
+def _decode_gds_real8(b: bytes) -> float:
+    """Decode GDSII 8-byte IBM excess-64 floating-point number."""
+    if len(b) != 8 or b == b"\x00" * 8:
+        return 0.0
+    sign = -1.0 if (b[0] & 0x80) else 1.0
+    exp = (b[0] & 0x7F) - 64
+    mant = int.from_bytes(b[1:8], "big") / float(1 << 56)
+    return sign * mant * (16.0 ** exp)
+
+
+def _parse_gds_file(path: str | Path, max_shapes: int = 20000) -> dict[str, Any]:
+    """Clean-room stdlib hierarchical GDSII stream reader (UNITS, BOUNDARY, PATH, SREF, AREF)."""
+    p = Path(path)
+    if not p.is_file():
+        raise ShellError("E_GDS_IO", f"GDS file not found: {p}")
+    data = p.read_bytes()
+    pos = 0
+    dbu_um = 1e-3  # default 1 nm = 0.001 um
+    structs: dict[str, dict[str, Any]] = {}
+    referenced: set[str] = set()
+    cur_s: dict[str, Any] | None = None
+    cur_kind = ""
+    cur_layer = 0
+    cur_dt = 0
+    cur_sname = ""
+    cur_strans = 0
+    cur_angle = 0.0
+    cur_xy: list[tuple[float, float]] = []
+
+    while pos + 4 <= len(data):
+        rlen, rtype, _dtype = struct.unpack_from(">HBB", data, pos)
+        if rlen < 4 or pos + rlen > len(data):
+            break
+        payload = data[pos + 4 : pos + rlen]
+        pos += rlen
+        if rtype == 0x03 and len(payload) == 16:  # UNITS (user_units/dbu, meters/dbu)
+            m_per_dbu = _decode_gds_real8(payload[8:16])
+            if m_per_dbu > 0.0:
+                dbu_um = m_per_dbu * 1e6
+        elif rtype == 0x06:  # STRNAME
+            sname = payload.rstrip(b"\x00").decode("ascii", errors="replace")
+            cur_s = {
+                "name": sname, "shapes": [], "srefs": [],
+                "bbox": [math.inf, math.inf, -math.inf, -math.inf],
+            }
+            structs[sname] = cur_s
+        elif rtype == 0x07:  # ENDSTR
+            cur_s = None
+        elif rtype == 0x08:  # BOUNDARY
+            cur_kind, cur_xy, cur_layer, cur_dt = "boundary", [], 0, 0
+        elif rtype == 0x09:  # PATH
+            cur_kind, cur_xy, cur_layer, cur_dt = "path", [], 0, 0
+        elif rtype == 0x0A:  # SREF
+            cur_kind, cur_xy, cur_sname, cur_strans, cur_angle = "sref", [], "", 0, 0.0
+        elif rtype == 0x0B:  # AREF
+            cur_kind, cur_xy, cur_sname, cur_strans, cur_angle = "aref", [], "", 0, 0.0
+        elif rtype == 0x0C:  # TEXT
+            cur_kind, cur_xy = "text", []
+        elif rtype == 0x0D and len(payload) >= 2:  # LAYER
+            cur_layer = struct.unpack(">H", payload[:2])[0]
+        elif rtype == 0x0E and len(payload) >= 2:  # DATATYPE
+            cur_dt = struct.unpack(">H", payload[:2])[0]
+        elif rtype == 0x12:  # SNAME
+            cur_sname = payload.rstrip(b"\x00").decode("ascii", errors="replace")
+        elif rtype == 0x1A and len(payload) >= 2:  # STRANS
+            cur_strans = struct.unpack(">H", payload[:2])[0]
+        elif rtype == 0x1C and len(payload) == 8:  # ANGLE
+            cur_angle = _decode_gds_real8(payload)
+        elif rtype == 0x10 and len(payload) >= 8:  # XY
+            for i in range(len(payload) // 8):
+                xi, yi = struct.unpack_from(">ii", payload, i * 8)
+                cur_xy.append((xi * dbu_um, yi * dbu_um))
+        elif rtype == 0x11 and cur_s is not None:  # ENDEL
+            bb = cur_s["bbox"]
+            if cur_kind in ("boundary", "path") and cur_xy:
+                lkey = f"L{cur_layer}/D{cur_dt}"
+                xs = [pt[0] for pt in cur_xy]
+                ys = [pt[1] for pt in cur_xy]
+                bx0, by0, bx1, by1 = min(xs), min(ys), max(xs), max(ys)
+                bb[0], bb[1] = min(bb[0], bx0), min(bb[1], by0)
+                bb[2], bb[3] = max(bb[2], bx1), max(bb[3], by1)
+                is_rect = (
+                    cur_kind == "boundary"
+                    and len(cur_xy) in (4, 5)
+                    and len({round(v, 5) for v in xs}) <= 2
+                    and len({round(v, 5) for v in ys}) <= 2
+                )
+                cur_s["shapes"].append(
+                    {"kind": cur_kind, "layer": lkey, "pts": cur_xy,
+                     "rect": (bx0, by0, bx1, by1) if is_rect else None}
+                )
+            elif cur_kind in ("sref", "aref") and cur_sname and cur_xy:
+                referenced.add(cur_sname)
+                cur_s["srefs"].append(
+                    {
+                        "name": cur_sname,
+                        "x": cur_xy[0][0],
+                        "y": cur_xy[0][1],
+                        "reflect_x": bool(cur_strans & 0x8000),
+                        "angle": cur_angle,
+                    }
+                )
+            cur_kind, cur_xy = "", []
+
+    # Identify top-level struct (never referenced by another struct; fallback = most elements).
+    top_candidates = [nm for nm in structs if nm not in referenced]
+    if top_candidates:
+        top_name = max(
+            top_candidates,
+            key=lambda nm: len(structs[nm]["shapes"]) + len(structs[nm]["srefs"]),
+        )
+    elif structs:
+        top_name = max(
+            structs, key=lambda nm: len(structs[nm]["shapes"]) + len(structs[nm]["srefs"])
+        )
+    else:
+        top_name = ""
+
+    def _transform_bbox(
+        bb: list[float], x: float, y: float, reflect_x: bool, angle_deg: float
+    ) -> tuple[float, float, float, float]:
+        if not math.isfinite(bb[0]):
+            return (x, y, x, y)
+        corners = [
+            (bb[0], bb[1]), (bb[2], bb[1]), (bb[2], bb[3]), (bb[0], bb[3])
+        ]
+        rad = math.radians(angle_deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        txs, tys = [], []
+        for cx, cy in corners:
+            if reflect_x:
+                cy = -cy
+            rx = cx * ca - cy * sa + x
+            ry = cx * sa + cy * ca + y
+            txs.append(rx)
+            tys.append(ry)
+        return (min(txs), min(tys), max(txs), max(tys))
+
+    top_shapes: list[dict[str, Any]] = []
+    sref_boxes: list[tuple[str, float, float, float, float]] = []
+    layer_counts: dict[str, int] = {}
+    min_x, min_y = math.inf, math.inf
+    max_x, max_y = -math.inf, -math.inf
+
+    if top_name and top_name in structs:
+        top_s = structs[top_name]
+        for sh in top_s["shapes"]:
+            lk = sh["layer"]
+            layer_counts[lk] = layer_counts.get(lk, 0) + 1
+            if len(top_shapes) < max_shapes:
+                top_shapes.append(sh)
+        bb = top_s["bbox"]
+        if math.isfinite(bb[0]):
+            min_x, min_y, max_x, max_y = bb[0], bb[1], bb[2], bb[3]
+        for ref in top_s["srefs"]:
+            child = structs.get(ref["name"])
+            cbb = child["bbox"] if child else [0.0, 0.0, 1.0, 1.0]
+            bx0, by0, bx1, by1 = _transform_bbox(
+                cbb, ref["x"], ref["y"], ref["reflect_x"], ref["angle"]
+            )
+            sref_boxes.append((ref["name"], bx0, by0, bx1, by1))
+            min_x, min_y = min(min_x, bx0), min(min_y, by0)
+            max_x, max_y = max(max_x, bx1), max(max_y, by1)
+        if sref_boxes:
+            layer_counts["SREF_CELLS"] = len(sref_boxes)
+
+    die = (
+        (min_x, min_y, max_x, max_y)
+        if math.isfinite(min_x) and math.isfinite(min_y)
+        else (0.0, 0.0, 100.0, 100.0)
+    )
+    return {
+        "path": str(p),
+        "top_struct": top_name,
+        "structs": list(structs),
+        "die_box": die,
+        "shapes": top_shapes,
+        "sref_boxes": sref_boxes,
+        "layer_counts": layer_counts,
+        "layers": sorted(layer_counts),
+        "total_shapes": sum(v for k, v in layer_counts.items() if k != "SREF_CELLS"),
+        "sref_count": len(sref_boxes),
+    }
+
+
 def _h_load_tech_geom(s: ShellSession, a: ParsedArgs) -> str:
     if not a.positionals:
         raise ShellError("E_CMD_ARG", "load_tech_geom requires one or more .lef paths")
-    st = parse_lef([str(p) for p in a.positionals], s.db)
-    return f"macros={st.macros} sites={st.sites} obs_rects={st.obs_rects}"
+    paths = [str(p) for p in a.positionals]
+    st = parse_lef(paths, s.db)
+    macros: list[dict[str, Any]] = []
+    layers: set[str] = set()
+    for p in paths:
+        prev = _parse_lef_preview(p)
+        macros.extend(prev["macros"])
+        layers.update(prev["layers"])
+    s._layout_overlay["lef"] = {"macros": macros, "layers": sorted(layers)}
+    s._layout_overlay["macro_sizes"] = {m["name"]: (m["w"], m["h"]) for m in macros}
+    return (
+        f"macros={st.macros} sites={st.sites} obs_rects={st.obs_rects} "
+        f"preview_macros={len(macros)}"
+    )
 
 
 def _h_load_floorplan(s: ShellSession, a: ParsedArgs) -> str:
     if not a.positionals:
         raise ShellError("E_CMD_ARG", "load_floorplan requires a .def path")
-    st = parse_def(str(a.positionals[0]), s.db, spare_patterns=tuple(a.get("-spare_glob", [])))
+    path_str = str(a.positionals[0])
+    st = parse_def(path_str, s.db, spare_patterns=tuple(a.get("-spare_glob", [])))
+    msizes = s._layout_overlay.get("macro_sizes", {})
+    prev = _parse_def_preview(path_str, macro_sizes=msizes)
+    s._layout_overlay["def"] = prev
     return (
         f"rows={st.rows} placed={st.components_placed} fixed={st.components_fixed} "
-        f"spares={st.spares_found} blockages={st.blockages} overlaps={st.overlaps}"
+        f"spares={st.spares_found} blockages={st.blockages} overlaps={st.overlaps} "
+        f"def_comps={len(prev['comps'])} pins={len(prev['pins'])} nets={prev['net_count']}"
+    )
+
+
+def _h_load_gds(s: ShellSession, a: ParsedArgs) -> str:
+    if not a.positionals:
+        raise ShellError("E_CMD_ARG", "load_gds requires a .gds path")
+    max_shapes = int(a.get("-max_shapes", 20000))
+    gds = _parse_gds_file(str(a.positionals[0]), max_shapes=max_shapes)
+    s._layout_overlay["gds"] = gds
+    return (
+        f"top={gds['top_struct']} structs={len(gds['structs'])} "
+        f"shapes={gds['total_shapes']} shown={len(gds['shapes'])} "
+        f"srefs={gds['sref_count']} layers={len(gds['layers'])}"
     )
 
 
@@ -2397,6 +3170,427 @@ def _h_show_early_paths(s: ShellSession, a: ParsedArgs) -> str:
     return _format_paths(s, a, "early")
 
 
+def _pin_fanout_and_cap_pf(db: DesignDB, pin_id: int, is_fall: bool) -> tuple[int | None, float]:
+    nl = db.netlist
+    lib = db.lib
+    if pin_id == INVALID_ID or pin_id >= nl.num_pins or int(nl.pin_alive[pin_id]) == 0:
+        return None, math.nan
+    pdir = PinDir(int(nl.pin_dir[pin_id]))
+    if pdir not in (PinDir.OUTPUT, PinDir.INOUT):
+        return None, math.nan
+    nid = int(nl.pin_net_id[pin_id])
+    if nid == INVALID_ID or nid >= nl.num_nets or int(nl.net_alive[nid]) == 0:
+        return None, math.nan
+    pins = nl.net_loads_csr.row(nid)
+    fanout = 0
+    cap_pf = 0.0
+    for peer in pins:
+        pid = int(peer)
+        if pid >= nl.num_pins or int(nl.pin_alive[pid]) == 0:
+            continue
+        fanout += 1
+        lpid = int(nl.pin_lib_pin_id[pid])
+        if lpid != INVALID_ID and lpid < lib.num_pins:
+            cap_pf += float(lib.pin_cap_fall[lpid] if is_fall else lib.pin_cap_rise[lpid])
+    return fanout, cap_pf
+
+
+def _pin_ref_label(db: DesignDB, pin_id: int) -> str:
+    nl = db.netlist
+    lib = db.lib
+    st = db.strings
+    if pin_id == INVALID_ID or pin_id >= nl.num_pins or int(nl.pin_alive[pin_id]) == 0:
+        return ""
+    if int(nl.pin_flags[pin_id]) & int(PinFlags.PORT):
+        return "in" if PinDir(int(nl.pin_dir[pin_id])) == PinDir.INPUT else "out"
+    iid = int(nl.pin_inst_id[pin_id])
+    if iid == INVALID_ID or iid >= nl.num_insts:
+        return ""
+    cid = int(nl.inst_lib_cell_id[iid])
+    if cid != INVALID_ID and cid < lib.num_cells:
+        return st.lookup(int(lib.cell_name_str[cid]))
+    return "BB"
+
+
+def _inst_or_port_name(db: DesignDB, pin_id: int, fallback: str) -> str:
+    nl = db.netlist
+    if 0 <= pin_id < nl.num_pins and int(nl.pin_alive[pin_id]) == 1:
+        if int(nl.pin_flags[pin_id]) & int(PinFlags.PORT):
+            return fallback
+        iid = int(nl.pin_inst_id[pin_id])
+        if iid != INVALID_ID and iid < nl.num_insts:
+            return db.strings.lookup(int(nl.inst_name_str[iid]))
+    return fallback
+
+
+def _match_pin_spec(db: DesignDB, pin_id: int, spec: Any, s: ShellSession) -> bool:
+    if spec is None:
+        return True
+    if isinstance(spec, ObjBag):
+        ids = {int(x) for x in spec.ids}
+        return pin_id in ids
+    raw = str(spec).strip()
+    if not raw or raw == "*":
+        return True
+    pname = db.strings.lookup(int(db.netlist.pin_name_str[pin_id])) if (
+        0 <= pin_id < db.netlist.num_pins
+    ) else ""
+    iname = _inst_or_port_name(db, pin_id, pname)
+    pat = raw.lower()
+    return (
+        fnmatch.fnmatchcase(pname.lower(), pat)
+        or fnmatch.fnmatchcase(iname.lower(), pat)
+    )
+
+
+def _format_sta_report(s: ShellSession, a: ParsedArgs) -> str:
+    """Format an industry-standard tabular STA timing report from OpenECO-DB."""
+    st, _ = _ensure_timing(s)
+    db = s.db
+    con = db.constraints
+    delay_type = str(a.get("-delay_type", "max"))
+    is_late = delay_type == "max"
+    path_type = str(a.get("-path_type", "full"))
+    max_paths = max(1, int(a.get("-max_paths", 1)))
+    nworst = max(1, int(a.get("-nworst", 1)))
+    digits = max(1, min(8, int(a.get("-significant_digits", s.app_cfg.get("digits", 4)))))
+    unit = str(s.app_cfg.get("time_display_unit", "ns"))
+    scale = 1e-3 if unit == "ns" else 1.0
+    show_trans = a.flag("-transition_time") or (path_type == "full")
+    show_cap = a.flag("-capacitance")
+    show_nets = a.flag("-nets")
+    show_in_pins = a.flag("-input_pins") or (path_type == "full")
+    nosplit = a.flag("-nosplit")
+    sl_lt = a.get("-slack_lesser_than")
+    sl_gt = a.get("-slack_greater_than")
+    group_flt = a.get("-group")
+    from_spec = a.get("-from")
+    to_spec = a.get("-to")
+    thru_spec = a.get("-through")
+
+    def _clk_info(clk_id: int) -> tuple[str, float]:
+        if clk_id == INVALID_ID or clk_id >= con.num_clocks or int(con.clk_alive[clk_id]) == 0:
+            return "(async)", 0.0
+        cname = db.strings.lookup(int(con.clk_name_str[clk_id]))
+        per = float(con.clk_period[clk_id])
+        return cname, (per if math.isfinite(per) else 0.0)
+
+    candidates: list[tuple[float, str, Any]] = []
+    for ep in st.endpoints:
+        if ep.is_false_path:
+            continue
+        slack = ep.slack_setup_ps if is_late else ep.slack_hold_ps
+        if not math.isfinite(slack):
+            continue
+        if sl_lt is not None and (slack * scale) >= float(sl_lt):
+            continue
+        if sl_gt is not None and (slack * scale) <= float(sl_gt):
+            continue
+        cname, _ = _clk_info(ep.clk_id)
+        if group_flt and not fnmatch.fnmatchcase(cname.lower(), str(group_flt).lower()):
+            continue
+        ep_pid = int(db.timing.v_pin_id[ep.data_vid])
+        if to_spec is not None and not _match_pin_spec(db, ep_pid, to_spec, s):
+            continue
+        candidates.append((slack, cname, ep))
+
+    sort_by = str(a.get("-sort_by", "slack"))
+    if sort_by == "group":
+        candidates.sort(key=lambda item: (item[1], item[0]))
+    else:
+        candidates.sort(key=lambda item: item[0])
+
+    selected: list[tuple[float, str, Any, Any]] = []
+    seen_ep_count: dict[int, int] = {}
+    for slack, cname, ep in candidates:
+        ep_pid = int(db.timing.v_pin_id[ep.data_vid])
+        if seen_ep_count.get(ep_pid, 0) >= nworst:
+            continue
+        p = extract_path(ep.data_vid, db, st, path_type="setup" if is_late else "hold")
+        if not p.stages:
+            continue
+        if from_spec is not None and not _match_pin_spec(db, p.stages[0].pin_id, from_spec, s):
+            continue
+        if thru_spec is not None and not any(
+            _match_pin_spec(db, sg.pin_id, thru_spec, s) for sg in p.stages
+        ):
+            continue
+        selected.append((slack, cname, ep, p))
+        seen_ep_count[ep_pid] = seen_ep_count.get(ep_pid, 0) + 1
+        if len(selected) >= max_paths:
+            break
+
+    if a.flag("-json"):
+        payload = []
+        for slack, cname, _ep, p in selected:
+            arr_ps = p.stages[-1].arrival_ps
+            req_ps = (arr_ps + slack) if is_late else (arr_ps - slack)
+            payload.append(
+                {
+                    "path_group": cname,
+                    "delay_type": delay_type,
+                    "startpoint": p.stages[0].pin_name,
+                    "endpoint": p.stages[-1].pin_name,
+                    "arrival_ps": arr_ps,
+                    "required_ps": req_ps,
+                    "slack_ps": slack,
+                    "status": "MET" if slack >= 0.0 else "VIOLATED",
+                    "crpr_ps": p.crpr_ps,
+                    "stages": [
+                        {
+                            "pin": sg.pin_name,
+                            "edge": "f" if sg.is_fall else "r",
+                            "incr_ps": sg.incr_delay_ps,
+                            "arr_ps": sg.arrival_ps,
+                            "slew_ps": sg.slew_ps,
+                        }
+                        for sg in p.stages
+                    ],
+                }
+            )
+        return json.dumps(payload, indent=2)
+
+    if not selected:
+        return "No paths."
+
+    def _fn(ps: float) -> str:
+        return f"{ps * scale:.{digits}f}"
+
+    if path_type == "end":
+        hdr = (
+            f"{'Endpoint':48s} {'Path Group':14s} {'Path':>10s} {'Slack':>12s}  Status"
+        )
+        out_end = [hdr, "-" * len(hdr)]
+        for slack, cname, _ep, p in selected:
+            status = "MET" if slack >= 0.0 else "VIOLATED"
+            arr_ps = p.stages[-1].arrival_ps
+            out_end.append(
+                f"{p.stages[-1].pin_name[:48]:48s} {cname[:14]:14s} "
+                f"{_fn(arr_ps):>10s} {_fn(slack):>12s}  {status}"
+            )
+        return "\n".join(out_end)
+
+    if path_type == "summary":
+        hdr = f"{'Startpoint':34s} {'Endpoint':34s} {'Slack':>12s}  Status"
+        out_sum = [hdr, "-" * len(hdr)]
+        for slack, _cname, _ep, p in selected:
+            status = "MET" if slack >= 0.0 else "VIOLATED"
+            out_sum.append(
+                f"{p.stages[0].pin_name[:34]:34s} {p.stages[-1].pin_name[:34]:34s} "
+                f"{_fn(slack):>12s}  {status}"
+            )
+        return "\n".join(out_sum)
+
+    # Classic full / short Synopsys-style STA report
+    pt_col = 52 if not nosplit else max(
+        52, max(len(sg.pin_name) + 14 for _sl, _c, _e, p in selected for sg in p.stages)
+    )
+    cols = [f"{'Point':{pt_col}s}"]
+    if show_cap:
+        cols.append(f"{'Cap':>8s}")
+    if show_trans:
+        cols.append(f"{'Trans':>8s}")
+    if show_cap:
+        cols.append(f"{'Fanout':>6s}")
+    cols.append(f"{'Incr':>8s}")
+    cols.append(f"{'Path':>10s}")
+    table_hdr = " ".join(cols)
+    rule = "-" * (len(table_hdr) + 2)
+
+    def _row(label: str, incr: str = "", path_v: str = "", edge: str = "",
+             trans: str = "", cap: str = "", fan: str = "") -> str:
+        tail_parts: list[str] = []
+        if show_cap:
+            tail_parts.append(f"{cap:>8s}")
+        if show_trans:
+            tail_parts.append(f"{trans:>8s}")
+        if show_cap:
+            tail_parts.append(f"{fan:>6s}")
+        tail_parts.append(f"{incr:>8s}")
+        tail_parts.append(f"{path_v:>10s}")
+        tail = " ".join(tail_parts)
+        if edge:
+            tail = f"{tail} {edge}"
+        if not nosplit and len(label) > pt_col:
+            return f"{label}\n{'':{pt_col}s} {tail}"
+        return f"{label:{pt_col}s} {tail}"
+
+    blocks: list[str] = []
+    for slack, cname, ep, p in selected:
+        _, period_ps = _clk_info(ep.clk_id)
+        sp_pin = p.stages[0].pin_id
+        ep_pin = p.stages[-1].pin_id
+        sp_name = _inst_or_port_name(db, sp_pin, p.stages[0].pin_name)
+        ep_name = _inst_or_port_name(db, ep_pin, p.stages[-1].pin_name)
+        sp_is_port = (
+            0 <= sp_pin < db.netlist.num_pins
+            and bool(int(db.netlist.pin_flags[sp_pin]) & int(PinFlags.PORT))
+        )
+        ep_is_port = ep.is_output_port
+        sp_desc = (
+            f"(input port clocked by {cname})"
+            if sp_is_port
+            else f"(rising edge-triggered flip-flop clocked by {cname})"
+        )
+        ep_desc = (
+            f"(output port clocked by {cname})"
+            if ep_is_port
+            else f"(rising edge-triggered flip-flop clocked by {cname})"
+        )
+        arr_ps = p.stages[-1].arrival_ps
+        req_ps = (arr_ps + slack) if is_late else (arr_ps - slack)
+        cap_edge_ps = (
+            float(ep.max_delay_override)
+            if (is_late and math.isfinite(ep.max_delay_override))
+            else (
+                float(ep.min_delay_override)
+                if (not is_late and math.isfinite(ep.min_delay_override))
+                else (period_ps * max(1, ep.mcp_setup) if is_late else 0.0)
+            )
+        )
+        lib_chk_ps = (
+            (ep.output_delay_late_ps if ep_is_port else ep.setup_time_ps)
+            if is_late
+            else (ep.output_delay_early_ps if ep_is_port else ep.hold_time_ps)
+        )
+        unc_ps = ep.uncertainty_setup_ps if is_late else ep.uncertainty_hold_ps
+        crpr_ps = ep.crpr_setup_ps if is_late else ep.crpr_hold_ps
+        cap_clk_pin = ep.clk_pin_id
+        cap_clk_name = (
+            db.strings.lookup(int(db.netlist.pin_name_str[cap_clk_pin]))
+            if (cap_clk_pin != INVALID_ID and cap_clk_pin < db.netlist.num_pins)
+            else ""
+        )
+        cap_clk_ref = _pin_ref_label(db, cap_clk_pin)
+        cap_clk_dly = (
+            st.clk_at_min.get(cap_clk_pin, 0.0)
+            if is_late
+            else st.clk_at_max.get(cap_clk_pin, 0.0)
+        )
+        launch_clk_dly = (
+            st.clk_at_max.get(ep.launch_clk_pin_id, 0.0)
+            if (is_late and ep.launch_clk_pin_id != INVALID_ID)
+            else st.clk_at_min.get(ep.launch_clk_pin_id, 0.0)
+        )
+        if not math.isfinite(cap_clk_dly):
+            cap_clk_dly = 0.0
+        if not math.isfinite(launch_clk_dly):
+            launch_clk_dly = 0.0
+
+        blk = [
+            f"Startpoint: {sp_name}",
+            f"            {sp_desc}",
+            f"Endpoint:   {ep_name}",
+            f"            {ep_desc}",
+            f"Path Group: {cname}",
+            f"Path Type:  {delay_type}",
+            "",
+            table_hdr,
+            rule,
+            _row(f"clock {cname} (rise edge)", _fn(0.0), _fn(0.0)),
+            _row("clock network delay (ideal)", _fn(launch_clk_dly), _fn(launch_clk_dly)),
+        ]
+        if path_type == "full":
+            seen_net: set[int] = set()
+            for sg_idx, sg in enumerate(p.stages):
+                pid = sg.pin_id
+                is_in = (
+                    0 <= pid < db.netlist.num_pins
+                    and PinDir(int(db.netlist.pin_dir[pid])) == PinDir.INPUT
+                )
+                if is_in and not show_in_pins and pid not in (sp_pin, ep_pin):
+                    continue
+                ref = _pin_ref_label(db, pid)
+                lbl = f"{sg.pin_name} ({ref})" if ref else sg.pin_name
+                incr_ps = sg.incr_delay_ps
+                if (
+                    sg_idx == 0
+                    and not sp_is_port
+                    and ep.launch_clk_pin_id != INVALID_ID
+                    and ep.launch_clk_pin_id < db.netlist.num_pins
+                    and incr_ps == 0.0
+                    and sg.arrival_ps > launch_clk_dly
+                ):
+                    lk_name = db.strings.lookup(
+                        int(db.netlist.pin_name_str[ep.launch_clk_pin_id])
+                    )
+                    lk_ref = _pin_ref_label(db, ep.launch_clk_pin_id)
+                    lk_lbl = f"{lk_name} ({lk_ref})" if lk_ref else lk_name
+                    blk.append(
+                        _row(lk_lbl, _fn(0.0), _fn(launch_clk_dly), "r",
+                             _fn(sg.slew_ps) if show_trans else "")
+                    )
+                    incr_ps = sg.arrival_ps - launch_clk_dly
+                fan_s, cap_s = "", ""
+                if show_cap:
+                    fo, cap_pf = _pin_fanout_and_cap_pf(db, pid, sg.is_fall)
+                    fan_s = str(fo) if fo is not None else ""
+                    cap_s = f"{cap_pf:.4f}" if math.isfinite(cap_pf) else ""
+                blk.append(
+                    _row(
+                        lbl,
+                        _fn(incr_ps),
+                        _fn(sg.arrival_ps),
+                        "f" if sg.is_fall else "r",
+                        _fn(sg.slew_ps) if show_trans else "",
+                        cap_s,
+                        fan_s,
+                    )
+                )
+                if show_nets and 0 <= pid < db.netlist.num_pins:
+                    nid = int(db.netlist.pin_net_id[pid])
+                    if nid != INVALID_ID and nid not in seen_net and not is_in:
+                        seen_net.add(nid)
+                        nname = db.strings.lookup(int(db.netlist.net_name_str[nid]))
+                        blk.append(_row(f"{nname} (net)"))
+        else:
+            for sg in (p.stages[0], p.stages[-1]):
+                ref = _pin_ref_label(db, sg.pin_id)
+                lbl = f"{sg.pin_name} ({ref})" if ref else sg.pin_name
+                blk.append(
+                    _row(lbl, _fn(sg.incr_delay_ps), _fn(sg.arrival_ps),
+                         "f" if sg.is_fall else "r")
+                )
+
+        blk.append(_row("data arrival time", "", _fn(arr_ps)))
+        blk.append("")
+        run_req = cap_edge_ps
+        blk.append(_row(f"clock {cname} (rise edge)", _fn(cap_edge_ps), _fn(run_req)))
+        run_req += cap_clk_dly
+        blk.append(_row("clock network delay (ideal)", _fn(cap_clk_dly), _fn(run_req)))
+        if crpr_ps != 0.0:
+            sign = 1.0 if is_late else -1.0
+            run_req += sign * crpr_ps
+            blk.append(_row("clock reconvergence pessimism", _fn(sign * crpr_ps), _fn(run_req)))
+        if unc_ps != 0.0:
+            d_unc = -unc_ps if is_late else unc_ps
+            run_req += d_unc
+            blk.append(_row("clock uncertainty", _fn(d_unc), _fn(run_req)))
+        if cap_clk_name:
+            c_lbl = f"{cap_clk_name} ({cap_clk_ref})" if cap_clk_ref else cap_clk_name
+            blk.append(_row(c_lbl, "", _fn(run_req), "r"))
+        chk_label = (
+            ("output external delay" if ep_is_port else "library setup time")
+            if is_late
+            else ("output external delay" if ep_is_port else "library hold time")
+        )
+        d_chk = -lib_chk_ps if is_late else lib_chk_ps
+        blk.append(_row(chk_label, _fn(d_chk), _fn(req_ps)))
+        blk.append(_row("data required time", "", _fn(req_ps)))
+        blk.append(rule)
+        blk.append(_row("data required time", "", _fn(req_ps)))
+        blk.append(_row("data arrival time", "", _fn(-arr_ps)))
+        blk.append(rule)
+        status = "MET" if slack >= 0.0 else "VIOLATED"
+        blk.append(_row(f"slack ({status})", "", _fn(slack)))
+        blocks.append("\n".join(blk))
+    return "\n\n".join(blocks)
+
+
+def _h_report_timing(s: ShellSession, a: ParsedArgs) -> str:
+    return _format_sta_report(s, a)
+
+
 def _h_show_worst(s: ShellSession, a: ParsedArgs) -> str:
     _, summ = _ensure_timing(s)
     bound = str(a.get("-bound", "late"))
@@ -2975,12 +4169,5400 @@ def _h_bench_deep_paths(s: ShellSession, a: ParsedArgs) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Complete 212-Command Registry Builder
+# Standalone Native Desktop EDA Workbench (`run_gui` inside ote_shell)
+# Strict green / white / black industrial CAD theme — zero browser/HTTP code.
+# ---------------------------------------------------------------------------
+
+EDA_THEME: dict[str, str] = {
+    # Chrome (white & crisp light neutral-green workstation UI)
+    "chrome_bg": "#F0F3F0",
+    "panel_bg": "#FFFFFF",
+    "header_bg": "#E1E7E1",
+    "status_bg": "#E4EAE4",
+    "border": "#96A396",
+    "border_soft": "#C8D1C8",
+    "text": "#0D120D",
+    "text_muted": "#3F4E3F",
+    # Engineering green accent
+    "green": "#0E6F3A",
+    "green_dark": "#084C26",
+    "green_soft": "#D4EBE0",
+    "green_pale": "#EAF4EE",
+    # Pure black CAD viewport + vector layer colors (green / white / black)
+    "canvas_bg": "#000000",
+    "grid_minor": "#0A2A17",
+    "grid_major": "#134B2B",
+    "layer_die": "#FFFFFF",
+    "layer_rows": "#1F9D55",
+    "layer_blockage": "#0F3D23",
+    "layer_cell": "#1E824C",
+    "layer_cell_fill": "#071C10",
+    "layer_seq": "#00C853",
+    "layer_seq_fill": "#092916",
+    "layer_port": "#86EFAC",
+    "layer_spare": "#4ADE80",
+    "layer_net": "#22C55E",
+    "layer_clk": "#00FF66",
+    "layer_crit": "#FFFFFF",
+    "layer_drc": "#FFFFFF",
+    "layer_label": "#E8F8EE",
+    "layer_delay": "#4ADE80",
+    "crosshair": "#1C5C36",
+}
+
+EDA_LAYER_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    ("grid", "Background Grid", EDA_THEME["grid_major"], False),
+    ("die", "Die / Core Area", EDA_THEME["layer_die"], True),
+    ("rows", "Placement Rows", EDA_THEME["layer_rows"], True),
+    ("blockages", "Blockages", EDA_THEME["layer_blockage"], True),
+    ("cells", "Standard Cells", EDA_THEME["layer_cell"], True),
+    ("seq", "Sequential (FF)", EDA_THEME["layer_seq"], True),
+    ("ports", "Ports / Terminals", EDA_THEME["layer_port"], True),
+    ("spares", "Spare Cells", EDA_THEME["layer_spare"], True),
+    ("nets", "Nets / Flightlines", EDA_THEME["layer_net"], True),
+    ("clocks", "Clock Nets", EDA_THEME["layer_clk"], True),
+    ("crit_path", "Critical Path", EDA_THEME["layer_crit"], True),
+    ("drc", "DRC Markers", EDA_THEME["layer_drc"], True),
+    ("labels", "Pin / Cell Labels", EDA_THEME["layer_label"], True),
+    ("delays", "Delay Annotations", EDA_THEME["layer_delay"], True),
+)
+
+_GUI_MUTATING_PREFIXES: tuple[str, ...] = (
+    "load_",
+    "bind_",
+    "eval_",
+    "save_snap",
+    "reset_",
+    "shell_cfg_set",
+    "shell_cfg_reset",
+    "alias",
+    "unalias",
+)
+
+
+def _gui_missing_tk_message() -> str:
+    return (
+        "Standalone desktop GUI requires Python's tkinter/Tk runtime.\n"
+        "On Ubuntu/WSL2 install it with:\n"
+        "    sudo apt install -y python3-tk\n"
+        "Then restart 'ote_shell' and run 'run_gui'."
+    )
+
+
+def _fmt_time(session: ShellSession, val_ps: float | None) -> str:
+    if val_ps is None or not math.isfinite(val_ps):
+        return "-"
+    unit = str(session.app_cfg.get("time_display_unit", "ns"))
+    digits = int(session.app_cfg.get("digits", 4))
+    scale = 1e-3 if unit == "ns" else 1.0
+    return f"{val_ps * scale:.{digits}f} {unit}"
+
+
+def _gui_overview_data(session: ShellSession) -> dict[str, Any]:
+    """Collect design KPIs and ordered (Metric, Value) rows for Summary dock."""
+    db = session.db
+    nl = db.netlist
+    con = db.constraints
+    phy = db.physical
+    summ = session.summary
+    drv = session.drv_summary
+
+    def _clean(v: float | None) -> float | None:
+        return None if (v is None or not math.isfinite(v)) else float(v)
+
+    top_name = (
+        db.strings.lookup(int(nl.mod_name_str[nl.top_mod_id]))
+        if nl.top_mod_id != INVALID_ID
+        else ""
+    )
+    clk_names = [
+        db.strings.lookup(int(con.clk_name_str[i]))
+        for i in range(con.num_clocks)
+        if int(con.clk_alive[i]) == 1
+    ]
+    sha_short = hashlib.sha256(db.topology_sha256().encode("ascii")).hexdigest()[:16]
+    wns_late = _clean(summ.wns_setup_ps if summ else None)
+    tns_late = _clean(summ.tns_setup_ps if summ else None)
+    wns_early = _clean(summ.wns_hold_ps if summ else None)
+    tns_early = _clean(summ.tns_hold_ps if summ else None)
+    nvp_late = summ.nvp_setup if summ else 0
+    nvp_early = summ.nvp_hold if summ else 0
+    drc_count = len(drv.viol_list) if drv else 0
+    loop_cuts = session.tg_state.loop_cuts if session.tg_state else 0
+    rows: list[tuple[str, str]] = [
+        ("Top Module", top_name or "(none)"),
+        ("Lib Cells", f"{db.lib.num_cells:,}"),
+        ("Instances", f"{nl.live_inst_count:,}"),
+        ("Nets", f"{nl.live_net_count:,}"),
+        ("Pins", f"{nl.live_pin_count:,}"),
+        ("Clocks", f"{len(clk_names)}"),
+        ("Placed Insts", f"{phy.num_placements:,}"),
+        ("Die Box (um)", f"{phy.die_box}" if phy.die_box else "(none)"),
+        ("Loop Cuts", str(loop_cuts)),
+        ("Setup WNS", _fmt_time(session, wns_late)),
+        ("Setup TNS", _fmt_time(session, tns_late)),
+        ("Setup NVP", str(nvp_late)),
+        ("Hold WNS", _fmt_time(session, wns_early)),
+        ("Hold TNS", _fmt_time(session, tns_early)),
+        ("Hold NVP", str(nvp_early)),
+        ("DRC Viols", str(drc_count)),
+        ("Topo SHA-256", sha_short),
+    ]
+    return {
+        "top": top_name,
+        "insts": nl.live_inst_count,
+        "nets": nl.live_net_count,
+        "pins": nl.live_pin_count,
+        "lib_cells": db.lib.num_cells,
+        "clocks": len(clk_names),
+        "clock_names": clk_names,
+        "wns_late_ps": wns_late,
+        "tns_late_ps": tns_late,
+        "nvp_late": nvp_late,
+        "wns_early_ps": wns_early,
+        "tns_early_ps": tns_early,
+        "nvp_early": nvp_early,
+        "drc_viols": drc_count,
+        "loop_cuts": loop_cuts,
+        "topology_sha256": sha_short,
+        "time_unit": str(session.app_cfg.get("time_display_unit", "ns")),
+        "digits": int(session.app_cfg.get("digits", 4)),
+        "rows": rows,
+    }
+
+
+def _gui_paths_data(
+    session: ShellSession, bound: str = "late", limit: int = 25
+) -> list[dict[str, Any]]:
+    """Return worst-first timing paths enriched with inst/cell metadata."""
+    if session.tg_state is None or session.summary is None:
+        return []
+    db = session.db
+    nl = db.netlist
+    lib = db.lib
+    st = db.strings
+    is_late = bound == "late"
+    eps = []
+    for ep in session.tg_state.endpoints:
+        if ep.is_false_path:
+            continue
+        sl = ep.slack_setup_ps if is_late else ep.slack_hold_ps
+        if math.isfinite(sl):
+            eps.append((sl, ep))
+    eps.sort(key=lambda item: item[0])
+
+    out: list[dict[str, Any]] = []
+    cap = max(1, min(50, int(limit)))
+    for sl, ep in eps[:cap]:
+        path = extract_path(
+            ep.data_vid,
+            db,
+            session.tg_state,
+            path_type="setup" if is_late else "hold",
+        )
+        if not path.stages:
+            continue
+        stages: list[dict[str, Any]] = []
+        for sg in path.stages:
+            pid = sg.pin_id
+            inst_id = INVALID_ID
+            net_id = INVALID_ID
+            inst_name = ""
+            ref_name = "PORT"
+            is_port = True
+            is_seq = False
+            is_clk = False
+            net_name = ""
+            net_short = ""
+            inst_pins: list[dict[str, Any]] = []
+            if 0 <= pid < nl.num_pins and int(nl.pin_alive[pid]) == 1:
+                pflags = int(nl.pin_flags[pid])
+                is_port = bool(pflags & int(PinFlags.PORT))
+                is_clk = bool(pflags & int(PinFlags.CLOCK))
+                net_id = int(nl.pin_net_id[pid])
+                if net_id != INVALID_ID and net_id < nl.num_nets:
+                    net_name = st.lookup(int(nl.net_name_str[net_id]))
+                    net_short = net_name.rsplit("/", 1)[-1]
+                inst_id = int(nl.pin_inst_id[pid])
+                if inst_id != INVALID_ID and inst_id < nl.num_insts:
+                    inst_name = st.lookup(int(nl.inst_name_str[inst_id]))
+                    iflags = int(nl.inst_flags[inst_id])
+                    is_seq = bool(iflags & int(InstFlags.SEQ))
+                    cid = int(nl.inst_lib_cell_id[inst_id])
+                    if cid != INVALID_ID and cid < lib.num_cells:
+                        ref_name = st.lookup(int(lib.cell_name_str[cid]))
+                    else:
+                        ref_name = "BB"
+                    # Exact real pins straight from NetlistStore CSR!
+                    for p_raw in nl.inst_pin_csr.row(inst_id):
+                        ip = int(p_raw)
+                        if ip < 0 or ip >= nl.num_pins or int(nl.pin_alive[ip]) == 0:
+                            continue
+                        ip_name = st.lookup(int(nl.pin_name_str[ip]))
+                        ip_short = ip_name.rsplit("/", 1)[-1]
+                        ip_dir_e = PinDir(int(nl.pin_dir[ip]))
+                        ip_dir = (
+                            "out"
+                            if ip_dir_e == PinDir.OUTPUT
+                            else ("inout" if ip_dir_e == PinDir.INOUT else "in")
+                        )
+                        ip_nid = int(nl.pin_net_id[ip])
+                        ip_nname = (
+                            st.lookup(int(nl.net_name_str[ip_nid]))
+                            if (ip_nid != INVALID_ID and ip_nid < nl.num_nets)
+                            else ""
+                        )
+                        ip_flags = int(nl.pin_flags[ip])
+                        ip_up = ip_short.upper()
+                        ip_inv = ip_up in (
+                            "AN", "BN", "CN", "DN", "A0N", "A1N", "A2N",
+                            "B0N", "B1N", "C0N", "C1N", "QN", "QB", "RN", "SN",
+                            "CKN", "CLKN", "RSTN", "SETN", "CLRN", "PREN", "ZN",
+                        ) or bool(re.match(r"^[A-Z]\d*N$", ip_up))
+                        inst_pins.append(
+                            {
+                                "id": ip,
+                                "name": ip_name,
+                                "short": ip_short,
+                                "dir": ip_dir,
+                                "net_id": ip_nid,
+                                "net_name": ip_nname,
+                                "net_short": ip_nname.rsplit("/", 1)[-1] if ip_nname else "",
+                                "is_clk": bool(ip_flags & int(PinFlags.CLOCK))
+                                or ip_up in ("CK", "CP", "CLK", "CKN", "CPN"),
+                                "is_inv": ip_inv,
+                            }
+                        )
+                elif is_port:
+                    inst_name = sg.pin_name
+            stages.append(
+                {
+                    "pin_id": pid,
+                    "pin_name": sg.pin_name,
+                    "inst_id": inst_id,
+                    "net_id": net_id,
+                    "net_name": net_name,
+                    "net_short": net_short,
+                    "inst_name": inst_name,
+                    "ref_name": ref_name,
+                    "is_port": is_port,
+                    "is_seq": is_seq,
+                    "is_clk": is_clk,
+                    "inst_pins": inst_pins,
+                    "edge": "v" if sg.is_fall else "^",
+                    "incr_ps": sg.incr_delay_ps,
+                    "arr_ps": sg.arrival_ps,
+                    "slew_ps": sg.slew_ps,
+                }
+            )
+        out.append(
+            {
+                "bound": "late" if is_late else "early",
+                "slack_ps": float(sl),
+                "crpr_ps": float(path.crpr_ps),
+                "start": stages[0]["pin_name"],
+                "end": stages[-1]["pin_name"],
+                "stage_count": len(stages),
+                "stages": stages,
+            }
+        )
+    return out
+
+
+def _is_inverted_pin_name(short_name: str) -> bool:
+    ip_up = short_name.upper()
+    return ip_up in (
+        "AN", "BN", "CN", "DN", "A0N", "A1N", "A2N",
+        "B0N", "B1N", "C0N", "C1N", "QN", "QB", "RN", "SN",
+        "CKN", "CLKN", "RSTN", "SETN", "CLRN", "PREN", "ZN",
+    ) or bool(re.match(r"^[A-Z]\d*N$", ip_up))
+
+
+def _extract_inst_pins(db: DesignDB, inst_id: int) -> list[dict[str, Any]]:
+    """Extract all live pins and attached net metadata for one NetlistStore instance."""
+    nl = db.netlist
+    st = db.strings
+    if inst_id == INVALID_ID or inst_id >= nl.num_insts:
+        return []
+    out: list[dict[str, Any]] = []
+    for p_raw in nl.inst_pin_csr.row(inst_id):
+        ip = int(p_raw)
+        if ip < 0 or ip >= nl.num_pins or int(nl.pin_alive[ip]) == 0:
+            continue
+        ip_name = st.lookup(int(nl.pin_name_str[ip]))
+        ip_short = ip_name.rsplit("/", 1)[-1]
+        ip_dir_e = PinDir(int(nl.pin_dir[ip]))
+        ip_dir = (
+            "out"
+            if ip_dir_e == PinDir.OUTPUT
+            else ("inout" if ip_dir_e == PinDir.INOUT else "in")
+        )
+        ip_nid = int(nl.pin_net_id[ip])
+        ip_nname = (
+            st.lookup(int(nl.net_name_str[ip_nid]))
+            if (ip_nid != INVALID_ID and ip_nid < nl.num_nets)
+            else ""
+        )
+        ip_flags = int(nl.pin_flags[ip])
+        out.append(
+            {
+                "id": ip,
+                "name": ip_name,
+                "short": ip_short,
+                "dir": ip_dir,
+                "net_id": ip_nid,
+                "net_name": ip_nname,
+                "net_short": ip_nname.rsplit("/", 1)[-1] if ip_nname else "",
+                "is_clk": bool(ip_flags & int(PinFlags.CLOCK))
+                or ip_short.upper() in ("CK", "CP", "CLK", "CKN", "CPN"),
+                "is_inv": _is_inverted_pin_name(ip_short),
+            }
+        )
+    return out
+
+
+def _make_cone_node(db: DesignDB, pin_id: int) -> dict[str, Any] | None:
+    nl = db.netlist
+    lib = db.lib
+    st = db.strings
+    if pin_id < 0 or pin_id >= nl.num_pins or int(nl.pin_alive[pin_id]) == 0:
+        return None
+    pflags = int(nl.pin_flags[pin_id])
+    is_port = bool(pflags & int(PinFlags.PORT))
+    is_clk = bool(pflags & int(PinFlags.CLOCK))
+    pname = st.lookup(int(nl.pin_name_str[pin_id]))
+    short_p = pname.rsplit("/", 1)[-1]
+    nid = int(nl.pin_net_id[pin_id])
+    nname = (
+        st.lookup(int(nl.net_name_str[nid]))
+        if (nid != INVALID_ID and nid < nl.num_nets)
+        else ""
+    )
+    if is_port:
+        return {
+            "key": -(pin_id + 1),
+            "inst_id": INVALID_ID,
+            "inst_name": pname,
+            "short_name": short_p,
+            "ref_name": "PORT",
+            "is_port": True,
+            "is_seq": False,
+            "is_clk": is_clk,
+            "in_pin": short_p,
+            "out_pin": short_p,
+            "in_pin_id": pin_id,
+            "out_pin_id": pin_id,
+            "out_net_id": nid,
+            "out_net_name": nname,
+            "out_net_short": nname.rsplit("/", 1)[-1] if nname else "",
+            "out_arr_ps": math.nan,
+            "in_arr_ps": math.nan,
+            "inst_pins": [],
+            "sym": {"kind": "port", "groups": (1,), "inv_out": False, "inv_in": False},
+        }
+    iid = int(nl.pin_inst_id[pin_id])
+    if iid == INVALID_ID or iid >= nl.num_insts or int(nl.inst_alive[iid]) == 0:
+        return None
+    iname = st.lookup(int(nl.inst_name_str[iid]))
+    iflags = int(nl.inst_flags[iid])
+    is_seq = bool(iflags & int(InstFlags.SEQ))
+    cid = int(nl.inst_lib_cell_id[iid])
+    ref = (
+        st.lookup(int(lib.cell_name_str[cid]))
+        if (cid != INVALID_ID and cid < lib.num_cells)
+        else "BB"
+    )
+    return {
+        "key": iid,
+        "inst_id": iid,
+        "inst_name": iname,
+        "short_name": iname.rsplit("/", 1)[-1],
+        "ref_name": ref,
+        "is_port": False,
+        "is_seq": is_seq,
+        "is_clk": is_clk,
+        "in_pin": short_p,
+        "out_pin": short_p,
+        "in_pin_id": pin_id,
+        "out_pin_id": pin_id,
+        "out_net_id": nid,
+        "out_net_name": nname,
+        "out_net_short": nname.rsplit("/", 1)[-1] if nname else "",
+        "out_arr_ps": math.nan,
+        "in_arr_ps": math.nan,
+        "inst_pins": _extract_inst_pins(db, iid),
+        "sym": _classify_gate_symbol(ref, short_p, short_p, is_seq=is_seq, is_port=False),
+    }
+
+
+def _gui_expand_cone(
+    session: ShellSession,
+    pin_id: int,
+    direction: str = "auto",
+    max_hops: int = 1,
+    max_neighbors: int = 8,
+    max_total: int = 24,
+) -> dict[str, Any]:
+    """Expand real fanin/fanout neighbors around a pin from OpenECO-DB."""
+    db = session.db
+    nl = db.netlist
+    st = db.strings
+    if pin_id < 0 or pin_id >= nl.num_pins or int(nl.pin_alive[pin_id]) == 0:
+        return {
+            "origin_pin_id": pin_id, "origin_pin_name": "", "origin_dir": "in",
+            "expanded_dir": "none", "nodes": [], "edges": [], "overflow": [],
+        }
+
+    is_origin_port = bool(int(nl.pin_flags[pin_id]) & int(PinFlags.PORT))
+    pdir_e = PinDir(int(nl.pin_dir[pin_id]))
+    pdir = "out" if pdir_e == PinDir.OUTPUT else ("inout" if pdir_e == PinDir.INOUT else "in")
+    eff_dir = direction
+    if eff_dir == "auto":
+        if is_origin_port:
+            # Primary input ports drive into the design (fanout); output ports receive (fanin).
+            eff_dir = "out" if pdir == "in" else "in"
+        else:
+            eff_dir = "out" if pdir == "out" else ("both" if pdir == "inout" else "in")
+
+    origin_name = st.lookup(int(nl.pin_name_str[pin_id]))
+    origin_node = _make_cone_node(db, pin_id)
+    origin_key = origin_node["key"] if origin_node else INVALID_ID
+
+    added_nodes: dict[int, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+    seen_edges: set[tuple[int, int]] = set()
+    overflow: list[dict[str, Any]] = []
+    hops_cap = max(1, min(3, int(max_hops)))
+    nb_cap = max(1, min(16, int(max_neighbors)))
+
+    def _add_edge(src_p: int, dst_p: int, nid: int, edir: str) -> None:
+        sig = (src_p, dst_p)
+        if sig in seen_edges:
+            return
+        seen_edges.add(sig)
+        sn = _make_cone_node(db, src_p)
+        dn = _make_cone_node(db, dst_p)
+        if sn is None or dn is None:
+            return
+        sp_s = st.lookup(int(nl.pin_name_str[src_p])).rsplit("/", 1)[-1]
+        dp_s = st.lookup(int(nl.pin_name_str[dst_p])).rsplit("/", 1)[-1]
+        nname = (
+            st.lookup(int(nl.net_name_str[nid]))
+            if (nid != INVALID_ID and nid < nl.num_nets)
+            else ""
+        )
+        nshort = nname.rsplit("/", 1)[-1] if nname else ""
+        is_clk = bool(int(nl.pin_flags[src_p]) & int(PinFlags.CLOCK)) or (
+            nid != INVALID_ID
+            and nid < nl.num_nets
+            and bool(int(nl.net_flags[nid]) & int(NetFlags.CLOCK))
+        )
+        edges.append(
+            {
+                "src_key": sn["key"],
+                "dst_key": dn["key"],
+                "src_pin_id": src_p,
+                "dst_pin_id": dst_p,
+                "src_pin": sp_s,
+                "dst_pin": dp_s,
+                "net_id": nid,
+                "net_name": nname,
+                "net_short": nshort,
+                "is_clk": is_clk,
+                "dir": edir,
+            }
+        )
+
+    def _walk(start_pin: int, walk_dir: str) -> None:
+        frontier: list[tuple[int, int]] = [(start_pin, 0)]
+        visited_pins: set[int] = {start_pin}
+        while frontier and len(added_nodes) < max_total:
+            cur_p, depth = frontier.pop(0)
+            if depth >= hops_cap:
+                continue
+            cur_nid = int(nl.pin_net_id[cur_p])
+            if cur_nid == INVALID_ID or cur_nid >= nl.num_nets or int(nl.net_alive[cur_nid]) == 0:
+                continue
+            if walk_dir == "in":
+                drv_p = int(nl.net_drv_pin_id[cur_nid])
+                if drv_p == INVALID_ID or drv_p == cur_p or drv_p >= nl.num_pins:
+                    continue
+                if int(nl.pin_alive[drv_p]) == 0:
+                    continue
+                dn = _make_cone_node(db, drv_p)
+                if dn is None:
+                    continue
+                if dn["key"] != origin_key and dn["key"] not in added_nodes:
+                    dn["cone_depth"] = depth + 1
+                    dn["cone_side"] = "left"
+                    cur_cn = _make_cone_node(db, cur_p)
+                    dn["anchor_key"] = cur_cn["key"] if cur_cn else origin_key
+                    added_nodes[dn["key"]] = dn
+                _add_edge(drv_p, cur_p, cur_nid, "in")
+                if depth + 1 < hops_cap and not dn["is_port"] and not dn["is_seq"]:
+                    for ip in dn["inst_pins"]:
+                        if ip["dir"] == "in" and ip["id"] not in visited_pins:
+                            visited_pins.add(ip["id"])
+                            frontier.append((ip["id"], depth + 1))
+            else:
+                loads = [
+                    int(x)
+                    for x in nl.net_loads_csr.row(cur_nid)
+                    if int(x) != cur_p
+                    and 0 <= int(x) < nl.num_pins
+                    and int(nl.pin_alive[int(x)]) == 1
+                ]
+                shown = loads[:nb_cap]
+                if len(loads) > len(shown):
+                    nname = st.lookup(int(nl.net_name_str[cur_nid]))
+                    overflow.append(
+                        {
+                            "pin_id": cur_p,
+                            "net_short": nname.rsplit("/", 1)[-1],
+                            "extra_count": len(loads) - len(shown),
+                            "total_loads": len(loads),
+                        }
+                    )
+                for lp in shown:
+                    if len(added_nodes) >= max_total:
+                        break
+                    ln = _make_cone_node(db, lp)
+                    if ln is None:
+                        continue
+                    if ln["key"] != origin_key and ln["key"] not in added_nodes:
+                        ln["cone_depth"] = depth + 1
+                        ln["cone_side"] = "right"
+                        ln["anchor_key"] = (
+                            _make_cone_node(db, cur_p)["key"]
+                            if _make_cone_node(db, cur_p)
+                            else origin_key
+                        )
+                        added_nodes[ln["key"]] = ln
+                    _add_edge(cur_p, lp, cur_nid, "out")
+                    if depth + 1 < hops_cap and not ln["is_port"] and not ln["is_seq"]:
+                        for op in ln["inst_pins"]:
+                            if op["dir"] == "out" and op["id"] not in visited_pins:
+                                visited_pins.add(op["id"])
+                                frontier.append((op["id"], depth + 1))
+
+    if eff_dir in ("in", "both"):
+        if origin_node is not None and pdir == "out" and not origin_node["is_port"]:
+            # If user asked for fanin on an output pin, walk from all instance inputs!
+            for ip in origin_node["inst_pins"]:
+                if ip["dir"] == "in":
+                    _walk(ip["id"], "in")
+        else:
+            _walk(pin_id, "in")
+    if eff_dir in ("out", "both"):
+        if origin_node is not None and pdir == "in" and not origin_node["is_port"]:
+            # If user asked for fanout on an input pin, walk from all instance outputs!
+            for op in origin_node["inst_pins"]:
+                if op["dir"] == "out":
+                    _walk(op["id"], "out")
+        else:
+            _walk(pin_id, "out")
+
+    return {
+        "origin_pin_id": pin_id,
+        "origin_pin_name": origin_name,
+        "origin_key": origin_key,
+        "origin_dir": pdir,
+        "expanded_dir": eff_dir,
+        "nodes": list(added_nodes.values()),
+        "edges": edges,
+        "overflow": overflow,
+    }
+
+
+def _gui_drc_rows(session: ShellSession, kind_filter: str = "All") -> list[dict[str, Any]]:
+    """Return DRC violation records optionally filtered by violation kind."""
+    drv = session.drv_summary
+    if drv is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for v in drv.viol_list:
+        if kind_filter != "All" and v.kind != kind_filter:
+            continue
+        out.append(
+            {
+                "kind": v.kind,
+                "pin_id": v.pin_id,
+                "net_id": v.net_id,
+                "pin": _get_obj_name(session, "pin", v.pin_id),
+                "limit": v.limit,
+                "actual": v.actual,
+                "slack": v.slack,
+                "status": "FAIL" if v.slack < 0.0 else "PASS",
+            }
+        )
+    return out
+
+
+def _gui_object_rows(
+    session: ShellSession, kind: str = "inst", query: str = "", limit: int = 300
+) -> list[dict[str, Any]]:
+    """Return compact object rows for the right-dock Objects browser."""
+    pats = [f"*{query}*"] if query.strip() else []
+    bag = _query_objects(session, kind, pats)
+    cap = max(1, min(2000, int(limit)))
+    return [
+        {"id": oid, "kind": kind, "name": _get_obj_name(session, kind, oid)}
+        for oid in bag.ids[:cap]
+    ]
+
+
+def _gui_property_rows(
+    session: ShellSession, kind: str, oid: int
+) -> list[tuple[str, str]]:
+    """Return dense (Attribute, Value) property sheet for one DB object."""
+    props_by_kind: dict[str, tuple[str, ...]] = {
+        "inst": (
+            "name",
+            "ref_name",
+            "area",
+            "leakage",
+            "is_seq",
+            "is_macro",
+            "is_spare",
+            "is_locked",
+            "pin_count",
+            "mim_group",
+            "x",
+            "y",
+            "orient",
+            "status",
+        ),
+        "pin": (
+            "name",
+            "dir",
+            "inst",
+            "net",
+            "is_port",
+            "is_clock",
+            "is_ideal",
+            "cap_rise",
+            "cap_fall",
+            "max_cap",
+            "max_tran",
+            "max_fanout",
+            "case_val",
+            "at_max",
+            "at_min",
+            "rt_max",
+            "rt_min",
+            "slew_max",
+        ),
+        "port": (
+            "name",
+            "dir",
+            "net",
+            "is_clock",
+            "is_ideal",
+            "case_val",
+            "at_max",
+            "at_min",
+            "slew_max",
+        ),
+        "net": ("name",),
+        "clk": ("name",),
+        "cell_def": ("name",),
+    }
+    rows: list[tuple[str, str]] = [("kind", kind), ("id", str(oid))]
+    nl = session.db.netlist
+    if kind == "net" and 0 <= oid < nl.num_nets:
+        nflags = int(nl.net_flags[oid])
+        fan_pins = nl.net_loads_csr.row_len(oid)
+        rows.append(("name", _get_obj_name(session, kind, oid)))
+        rows.append(("load_count", str(fan_pins)))
+        rows.append(("is_clock", str(int(bool(nflags & int(NetFlags.CLOCK))))))
+        rows.append(("is_ideal", str(int(bool(nflags & int(NetFlags.IDEAL))))))
+        return rows
+    for prop in props_by_kind.get(kind, ("name",)):
+        val = _get_obj_prop(session, kind, oid, prop)
+        if isinstance(val, float):
+            text = "-" if not math.isfinite(val) else f"{val:.4g}"
+        else:
+            text = "" if val is None else str(val)
+        rows.append((prop, text))
+    return rows
+
+
+def _classify_gate_symbol(
+    ref_name: str,
+    in_pin: str = "",
+    out_pin: str = "",
+    *,
+    is_seq: bool = False,
+    is_port: bool = False,
+) -> dict[str, Any]:
+    """Classify a standard-cell ref name into an IEEE/MIL-STD logic gate symbol."""
+    if is_port:
+        return {"kind": "port", "groups": (1,), "inv_out": False, "inv_in": False}
+    raw = ref_name.upper()
+    if is_seq or raw.startswith(("DFF", "SDFF", "DFC", "DFN", "DFQ", "EDFF", "FF", "TLAT", "LAT")):
+        return {
+            "kind": "dff",
+            "groups": (1,),
+            "inv_out": out_pin.upper() in ("QN", "Q_N", "QB"),
+            "inv_in": False,
+            "has_async_rst": ("R" in raw and ("RH" in raw or "RN" in raw or "DFC" in raw)),
+        }
+    # Strip common PDK drive/Vt suffixes (e.g. X1, XL, XP, D1, BWP..., HVT, LVT).
+    stem = re.sub(r"(?:BWP\w*|HVT|LVT|SVT|ULVT|X\d+|XL|XP|XM|D\d+P?\d*)$", "", raw)
+    stem = re.sub(r"^(?:CK|CLK|H|L)", "", stem)
+    inv_in = bool(re.search(r"N\d*$", in_pin.upper())) or (
+        "B" in stem[3:] if len(stem) > 3 else False
+    )
+
+    m_comp = re.match(r"^(AOI|AO|OAI|OA)(\d+)(B*)$", stem)
+    if m_comp:
+        fam, digits_s, b_suf = m_comp.group(1), m_comp.group(2), m_comp.group(3)
+        groups = tuple(max(1, int(ch)) for ch in digits_s[:3])
+        return {
+            "kind": fam.lower(),
+            "groups": groups,
+            "inv_out": fam.endswith("I"),
+            "inv_in": bool(b_suf) or inv_in,
+            "b_count": len(b_suf),
+        }
+    if stem.startswith("AOI"):
+        m_g = re.findall(r"\d", stem[3:])
+        return {
+            "kind": "aoi",
+            "groups": tuple(max(1, int(d)) for d in m_g[:3]) or (2, 1),
+            "inv_out": True,
+            "inv_in": "B" in stem[3:] or inv_in,
+            "b_count": stem[3:].count("B"),
+        }
+    if stem.startswith("OAI"):
+        m_g = re.findall(r"\d", stem[3:])
+        return {
+            "kind": "oai",
+            "groups": tuple(max(1, int(d)) for d in m_g[:3]) or (2, 1),
+            "inv_out": True,
+            "inv_in": "B" in stem[3:] or inv_in,
+            "b_count": stem[3:].count("B"),
+        }
+    if stem.startswith(("NAND", "ND")):
+        m = re.match(r"^(?:NAND|ND)(\d*)", stem)
+        nin = int(m.group(1)) if (m and m.group(1)) else 2
+        return {"kind": "nand", "groups": (max(2, min(4, nin)),), "inv_out": True, "inv_in": inv_in}
+    if stem.startswith(("AND", "AN")):
+        m = re.match(r"^(?:AND|AN)(\d*)", stem)
+        nin = int(m.group(1)) if (m and m.group(1)) else 2
+        return {"kind": "and", "groups": (max(2, min(4, nin)),), "inv_out": False, "inv_in": inv_in}
+    if stem.startswith(("XNOR", "XNR")):
+        return {"kind": "xnor", "groups": (2,), "inv_out": True, "inv_in": inv_in}
+    if stem.startswith(("XOR", "XR")):
+        return {"kind": "xor", "groups": (2,), "inv_out": False, "inv_in": inv_in}
+    if stem.startswith(("NOR", "NR")):
+        m = re.match(r"^(?:NOR|NR)(\d*)", stem)
+        nin = int(m.group(1)) if (m and m.group(1)) else 2
+        return {"kind": "nor", "groups": (max(2, min(4, nin)),), "inv_out": True, "inv_in": inv_in}
+    if stem.startswith("OR"):
+        m = re.match(r"^OR(\d*)", stem)
+        nin = int(m.group(1)) if (m and m.group(1)) else 2
+        return {"kind": "or", "groups": (max(2, min(4, nin)),), "inv_out": False, "inv_in": inv_in}
+    if stem.startswith(("INV", "IV", "NOT")):
+        return {"kind": "inv", "groups": (1,), "inv_out": True, "inv_in": False}
+    if stem.startswith(("BUF", "BF", "DLY", "DEL")):
+        return {"kind": "buf", "groups": (1,), "inv_out": False, "inv_in": False}
+    if stem.startswith(("MXI", "MUXI")):
+        return {"kind": "mux", "groups": (2,), "inv_out": True, "inv_in": False}
+    if stem.startswith(("MX", "MUX")):
+        return {"kind": "mux", "groups": (2,), "inv_out": False, "inv_in": False}
+    return {"kind": "box", "groups": (1,), "inv_out": False, "inv_in": inv_in}
+
+
+def _dist_point_to_segment(
+    px: float, py: float, x0: float, y0: float, x1: float, y1: float
+) -> float:
+    """Return Euclidean distance from point (px, py) to segment [(x0, y0), (x1, y1)]."""
+    dx = x1 - x0
+    dy = y1 - y0
+    if dx == 0.0 and dy == 0.0:
+        return math.hypot(px - x0, py - y0)
+    t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+
+
+def _or_back_offset(u: float, body_w: float) -> float:
+    """Exact horizontal concave back curve offset for OR/NOR/XOR gates at u in [0, 1]."""
+    return body_w * 0.24 * math.sin(math.pi * max(0.0, min(1.0, u)))
+
+
+def _split_compound_pins(
+    in_pins: list[dict[str, Any]], raw_groups: tuple[int, ...]
+) -> tuple[list[list[dict[str, Any]]], tuple[int, ...]]:
+    """Group real input pins to match compound gate sub-gates (e.g. AOI2BB1 -> [2, 1])."""
+    n_in = len(in_pins)
+    if n_in <= 0:
+        return [[]], (1,)
+    if sum(raw_groups) == n_in:
+        grp_lists: list[list[dict[str, Any]]] = []
+        cur = 0
+        for g in raw_groups:
+            grp_lists.append(in_pins[cur : cur + g])
+            cur += g
+        return grp_lists, raw_groups
+    # Group by letter prefix (A*, B*, C*) when Liberty pin names reveal real grouping.
+    by_letter: dict[str, list[dict[str, Any]]] = {}
+    for p in in_pins:
+        key = p["short"][0].upper() if p["short"] else "A"
+        by_letter.setdefault(key, []).append(p)
+    if len(by_letter) >= 2:
+        grp_lists = [by_letter[k] for k in sorted(by_letter)]
+        return grp_lists, tuple(len(g) for g in grp_lists)
+    return [in_pins], (n_in,)
+
+
+def _order_inst_pins(
+    inst_pins: list[dict[str, Any]], kind: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition real instance pins into (left_inputs, aux_bottom_pins, right_outputs)."""
+    outs = [p for p in inst_pins if p["dir"] in ("out", "inout")]
+    ins = [p for p in inst_pins if p["dir"] == "in"]
+    aux: list[dict[str, Any]] = []
+    if kind == "dff":
+        async_names = {"RN", "SN", "RST", "RSTN", "SET", "SETN", "CLR", "CLRN", "PRE", "PREN",
+                       "CDN", "SDN"}
+        left_ins: list[dict[str, Any]] = []
+        for p in ins:
+            if p["short"].upper() in async_names:
+                aux.append(p)
+            else:
+                left_ins.append(p)
+        def _dff_rank(p: dict[str, Any]) -> tuple[int, str]:
+            u = p["short"].upper()
+            order = {"D": 0, "SI": 1, "SE": 2, "EN": 2, "E": 2, "CK": 3, "CP": 3, "CLK": 3}
+            return (order.get(u, 2), u)
+        left_ins.sort(key=_dff_rank)
+        aux.sort(key=lambda p: p["short"])
+    elif kind == "mux":
+        sel_names = {"S", "S0", "S1", "SEL", "S0N"}
+        left_ins = [p for p in ins if p["short"].upper() not in sel_names]
+        aux = [p for p in ins if p["short"].upper() in sel_names]
+        left_ins.sort(key=lambda p: p["short"])
+    else:
+        left_ins = sorted(ins, key=lambda p: p["short"])
+    outs.sort(key=lambda p: p["short"])
+    return left_ins, aux, outs
+
+
+def _gui_schematic_scene(path_data: dict[str, Any] | None) -> dict[str, Any]:
+    """Build wrapped Manhattan gate-level schematic geometry with exact pin anchors."""
+    if not path_data or not path_data.get("stages"):
+        return {"nodes": [], "edges": [], "width": 800.0, "height": 420.0}
+
+    # Collapse consecutive pins belonging to the same instance into one gate node.
+    nodes: list[dict[str, Any]] = []
+    for sg in path_data["stages"]:
+        inst_id = int(sg["inst_id"])
+        is_port = bool(sg["is_port"])
+        can_merge = (
+            bool(nodes)
+            and not is_port
+            and not nodes[-1]["is_port"]
+            and inst_id != INVALID_ID
+            and inst_id == nodes[-1]["inst_id"]
+        )
+        short_pin = str(sg["pin_name"]).rsplit("/", 1)[-1]
+        if can_merge:
+            node = nodes[-1]
+            node["out_pin"] = short_pin
+            node["out_pin_id"] = int(sg["pin_id"])
+            node["out_net_id"] = int(sg["net_id"])
+            node["out_net_short"] = str(sg.get("net_short", ""))
+            node["out_net_name"] = str(sg.get("net_name", ""))
+            node["out_edge"] = str(sg["edge"])
+            node["out_arr_ps"] = float(sg["arr_ps"])
+            node["out_slew_ps"] = float(sg["slew_ps"])
+            node["cell_delay_ps"] = float(sg["incr_ps"])
+            node["is_clk"] = node["is_clk"] or bool(sg["is_clk"])
+        else:
+            inst_name = str(sg["inst_name"]) or str(sg["pin_name"])
+            is_seq = bool(sg["is_seq"])
+            sym = _classify_gate_symbol(
+                str(sg["ref_name"]), short_pin, short_pin,
+                is_seq=is_seq, is_port=is_port,
+            )
+            nodes.append(
+                {
+                    "idx": len(nodes),
+                    "inst_id": inst_id,
+                    "inst_name": inst_name,
+                    "short_name": inst_name.rsplit("/", 1)[-1],
+                    "ref_name": str(sg["ref_name"]),
+                    "is_port": is_port,
+                    "is_seq": is_seq,
+                    "is_clk": bool(sg["is_clk"]),
+                    "in_pin": short_pin,
+                    "out_pin": short_pin,
+                    "in_pin_id": int(sg["pin_id"]),
+                    "out_pin_id": int(sg["pin_id"]),
+                    "out_net_id": int(sg["net_id"]),
+                    "out_net_short": str(sg.get("net_short", "")),
+                    "out_net_name": str(sg.get("net_name", "")),
+                    "in_edge": str(sg["edge"]),
+                    "out_edge": str(sg["edge"]),
+                    "in_arr_ps": float(sg["arr_ps"]),
+                    "out_arr_ps": float(sg["arr_ps"]),
+                    "out_slew_ps": float(sg["slew_ps"]),
+                    "cell_delay_ps": 0.0,
+                    "net_delay_ps": float(sg["incr_ps"]) if nodes else 0.0,
+                    "inst_pins": list(sg.get("inst_pins") or ()),
+                    "sym": sym,
+                }
+            )
+
+    # Compute exact box sizes & pin anchor maps before routing edges!
+    cols = len(nodes) if len(nodes) <= 8 else 7
+    stub = 22.0
+    slot_w = 148.0
+    gap_x, gap_y = 92.0, 92.0
+    margin_x, margin_y = 56.0, 62.0
+
+    # Compute uniform max height per row so gates line up crisply like fc_shell!
+    node_dims: list[tuple[float, float, list[dict[str, Any]], list[dict[str, Any]],
+                          list[dict[str, Any]]]] = []
+    for node in nodes:
+        sym = node["sym"]
+        kind = sym["kind"]
+        inst_pins = node["inst_pins"]
+        if node["is_port"]:
+            node_dims.append((86.0, 28.0, [], [], []))
+            continue
+        if inst_pins:
+            left_ins, aux_pins, outs = _order_inst_pins(inst_pins, kind)
+        else:
+            # Fallback strictly for minimal synthetic dicts without inst_pins
+            left_ins = [{"id": node["in_pin_id"], "name": node["in_pin"],
+                         "short": node["in_pin"], "dir": "in", "net_id": INVALID_ID,
+                         "net_name": "", "net_short": "", "is_clk": False,
+                         "is_inv": bool(sym.get("inv_in"))}]
+            aux_pins = []
+            outs = [{"id": node["out_pin_id"], "name": node["out_pin"],
+                     "short": node["out_pin"], "dir": "out", "net_id": node["out_net_id"],
+                     "net_name": node["out_net_name"], "net_short": node["out_net_short"],
+                     "is_clk": False, "is_inv": bool(sym.get("inv_out"))}]
+        n_left = max(1, len(left_ins))
+        if kind in ("aoi", "ao", "oai", "oa"):
+            h = max(86.0, 28.0 + 22.0 * n_left)
+            w = 146.0
+        elif kind == "dff":
+            h = max(70.0, 18.0 * n_left + 16.0)
+            w = 136.0
+        elif kind in ("inv", "buf"):
+            h = 46.0
+            w = 96.0
+        else:
+            h = max(56.0, 20.0 + 16.0 * n_left)
+            w = 114.0 if n_left <= 2 else 124.0
+        node_dims.append((w, h, left_ins, aux_pins, outs))
+
+    num_rows = (len(nodes) + cols - 1) // cols
+    row_heights = [0.0] * num_rows
+    for idx, (_w, h, _l, _a, _o) in enumerate(node_dims):
+        r = idx // cols
+        row_heights[r] = max(row_heights[r], h)
+    row_y: list[float] = []
+    cur_y = margin_y
+    for rh in row_heights:
+        row_y.append(cur_y)
+        cur_y += rh + gap_y
+
+    for idx, node in enumerate(nodes):
+        row = idx // cols
+        col = idx % cols
+        w, h, left_ins, aux_pins, outs = node_dims[idx]
+        x = margin_x + col * (slot_w + gap_x) + (slot_w - w) * 0.5
+        y = row_y[row] + (row_heights[row] - h) * 0.5
+        node["row"] = row
+        node["col"] = col
+        node["x"] = x
+        node["y"] = y
+        node["w"] = w
+        node["h"] = h
+        node["cx"] = x + w * 0.5
+        node["cy"] = y + h * 0.5
+        node["stub"] = stub
+        node["left_ins"] = left_ins
+        node["aux_pins"] = aux_pins
+        node["out_pins"] = outs
+        node["total_pin_count"] = len(left_ins) + len(aux_pins) + len(outs)
+
+        # Build exact pin anchor dictionary in world coordinates!
+        anchors: dict[str, dict[str, Any]] = {}
+        kind = node["sym"]["kind"]
+        if node["is_port"]:
+            anchors[node["in_pin"]] = {
+                "x": x, "y": y + h * 0.5, "side": "left", "dir": "in",
+                "id": node["in_pin_id"], "short": node["in_pin"],
+                "name": node["inst_name"], "net_id": node["out_net_id"],
+                "net_short": node["out_net_short"], "is_inv": False,
+                "is_clk": node["is_clk"], "arr_ps": node["in_arr_ps"],
+            }
+            anchors[node["out_pin"]] = {
+                "x": x + w, "y": y + h * 0.5, "side": "right", "dir": "out",
+                "id": node["out_pin_id"], "short": node["out_pin"],
+                "name": node["inst_name"], "net_id": node["out_net_id"],
+                "net_short": node["out_net_short"], "is_inv": False,
+                "is_clk": node["is_clk"], "arr_ps": node["out_arr_ps"],
+            }
+            node["pin_anchors"] = anchors
+            continue
+
+        # Left input pin Y positions match EXACT sub-gate geometry!
+        if kind in ("aoi", "ao", "oai", "oa"):
+            grp_lists, grp_sizes = _split_compound_pins(left_ins, node["sym"]["groups"])
+            node["sym"]["groups"] = grp_sizes
+            node["compound_groups"] = grp_lists
+            n_grp = len(grp_lists)
+            slot_h = (h * 0.90) / max(1, n_grp)
+            for gi, gpins in enumerate(grp_lists):
+                gy0 = y + h * 0.05 + gi * slot_h + 2.0
+                gy1 = gy0 + slot_h - 4.0
+                g_len = len(gpins)
+                for k, p in enumerate(gpins):
+                    py = (
+                        (gy0 + gy1) * 0.5
+                        if g_len == 1
+                        else gy0 + (gy1 - gy0) * (0.28 + 0.44 * k / (g_len - 1))
+                    )
+                    anchors[p["short"]] = {
+                        "x": x, "y": py, "side": "left", "dir": "in",
+                        "id": p["id"], "short": p["short"], "name": p["name"],
+                        "net_id": p["net_id"], "net_short": p["net_short"],
+                        "is_inv": bool(p["is_inv"]), "is_clk": bool(p["is_clk"]),
+                        "arr_ps": node["in_arr_ps"] if p["short"] == node["in_pin"] else math.nan,
+                        "is_path": p["short"] == node["in_pin"],
+                    }
+        else:
+            n_l = len(left_ins)
+            for k, p in enumerate(left_ins):
+                py = (
+                    y + h * 0.5
+                    if n_l == 1
+                    else y + h * (0.19 + 0.62 * k / (n_l - 1))
+                )
+                anchors[p["short"]] = {
+                    "x": x, "y": py, "side": "left", "dir": "in",
+                    "id": p["id"], "short": p["short"], "name": p["name"],
+                    "net_id": p["net_id"], "net_short": p["net_short"],
+                    "is_inv": bool(p["is_inv"]), "is_clk": bool(p["is_clk"]),
+                    "arr_ps": node["in_arr_ps"] if p["short"] == node["in_pin"] else math.nan,
+                    "is_path": p["short"] == node["in_pin"],
+                }
+
+        # Auxiliary pins (e.g. DFF RN/SN or MUX S) along bottom edge
+        n_a = len(aux_pins)
+        for k, p in enumerate(aux_pins):
+            px = x + stub + (w - 2.0 * stub) * ((k + 1) / (n_a + 1))
+            anchors[p["short"]] = {
+                "x": px, "y": y + h + 8.0, "side": "bottom", "dir": "in",
+                "id": p["id"], "short": p["short"], "name": p["name"],
+                "net_id": p["net_id"], "net_short": p["net_short"],
+                "is_inv": bool(p["is_inv"]), "is_clk": bool(p["is_clk"]),
+                "arr_ps": node["in_arr_ps"] if p["short"] == node["in_pin"] else math.nan,
+                "is_path": p["short"] == node["in_pin"],
+            }
+
+        # Output pins on right edge
+        n_o = len(outs)
+        for k, p in enumerate(outs):
+            py = (
+                y + h * 0.5
+                if n_o == 1
+                else y + h * (0.28 + 0.44 * k / (n_o - 1))
+            )
+            anchors[p["short"]] = {
+                "x": x + w, "y": py, "side": "right", "dir": "out",
+                "id": p["id"], "short": p["short"], "name": p["name"],
+                "net_id": p["net_id"], "net_short": p["net_short"],
+                "is_inv": bool(p["is_inv"]), "is_clk": bool(p["is_clk"]),
+                "arr_ps": node["out_arr_ps"] if p["short"] == node["out_pin"] else math.nan,
+                "is_path": p["short"] == node["out_pin"],
+            }
+        node["pin_anchors"] = anchors
+
+    # Route exact pin-to-pin orthogonal Manhattan edges!
+    edges: list[dict[str, Any]] = []
+    for i in range(len(nodes) - 1):
+        a = nodes[i]
+        b = nodes[i + 1]
+        pa = a["pin_anchors"].get(a["out_pin"])
+        pb = b["pin_anchors"].get(b["in_pin"])
+        x0, y0 = (pa["x"], pa["y"]) if pa else (a["x"] + a["w"], a["cy"])
+        x1, y1 = (pb["x"], pb["y"]) if pb else (b["x"], b["cy"])
+        if a["row"] == b["row"]:
+            if abs(y0 - y1) < 1.0:
+                pts = [(x0, y0), (x1, y1)]
+            else:
+                mx = (x0 + x1) * 0.5
+                pts = [(x0, y0), (mx, y0), (mx, y1), (x1, y1)]
+        else:
+            mid_y = row_y[a["row"]] + row_heights[a["row"]] + gap_y * 0.56
+            pts = [
+                (x0, y0),
+                (x0 + 24.0, y0),
+                (x0 + 24.0, mid_y),
+                (x1 - 24.0, mid_y),
+                (x1 - 24.0, y1),
+                (x1, y1),
+            ]
+        net_label = a["out_net_short"] or (pa["net_short"] if pa else "")
+        edges.append(
+            {
+                "src_idx": i,
+                "dst_idx": i + 1,
+                "net_id": a["out_net_id"],
+                "net_name": a["out_net_name"] or net_label,
+                "net_short": net_label,
+                "delay_ps": b["net_delay_ps"],
+                "edge": b["in_edge"],
+                "is_clk": bool(a["is_clk"] or b["is_clk"]),
+                "pts": pts,
+                "src_pin": a["out_pin"],
+                "dst_pin": b["in_pin"],
+            }
+        )
+
+    total_w = margin_x * 2 + cols * slot_w + max(0, cols - 1) * gap_x
+    total_h = cur_y + margin_y * 0.5
+    return {"nodes": nodes, "edges": edges, "width": total_w, "height": total_h}
+
+
+def _gui_layout_scene(
+    session: ShellSession, path_data: dict[str, Any] | None = None, max_cells: int = 4000
+) -> dict[str, Any]:
+    """Build physical floorplan/placement/LEF-macro/GDSII geometry for the black layout canvas."""
+    db = session.db
+    phy = db.physical
+    nl = db.netlist
+    lib = db.lib
+    ov = session._layout_overlay
+    def_ov = ov.get("def")
+    lef_ov = ov.get("lef")
+    gds_ov = ov.get("gds")
+
+    layer_entries: list[tuple[str, str, int]] = []
+
+    if gds_ov is not None and (gds_ov.get("shapes") or gds_ov.get("sref_boxes")):
+        for idx, lk in enumerate(gds_ov["layers"]):
+            cnt = gds_ov["layer_counts"].get(lk, 0)
+            col = "#00C853" if lk == "SREF_CELLS" else _layer_color_for(lk, idx)
+            layer_entries.append((lk, col, cnt))
+        die = gds_ov["die_box"]
+        pad = max(1.0, (die[2] - die[0]) * 0.03)
+        return {
+            "has_layout": True,
+            "source": "gds",
+            "top_struct": gds_ov.get("top_struct", ""),
+            "die": die,
+            "view_box": (die[0] - pad, die[1] - pad, die[2] + pad, die[3] + pad),
+            "rows": [],
+            "blockages": [],
+            "cells": [],
+            "def_comps": [],
+            "def_pins": [],
+            "tracks": [],
+            "lef_macros": [],
+            "gds_shapes": gds_ov["shapes"],
+            "gds_srefs": gds_ov.get("sref_boxes", []),
+            "flightline": [],
+            "layer_entries": layer_entries,
+            "obj_counts": {
+                "die": 1,
+                "cells": len(gds_ov.get("sref_boxes", [])),
+                "nets": len(gds_ov["shapes"]),
+            },
+        }
+
+    die = phy.die_box or (def_ov["die_box"] if def_ov else None)
+    has_def_ov = def_ov is not None and (
+        bool(def_ov["rows"]) or bool(def_ov["comps"]) or bool(def_ov["pins"])
+    )
+    has_db_phy = phy.die_box is not None or phy.num_placements > 0
+
+    if not has_db_phy and not has_def_ov:
+        if lef_ov is not None and lef_ov.get("macros"):
+            macros = lef_ov["macros"]
+            cols = max(10, int(math.sqrt(len(macros)) * 1.45))
+            mboxes = []
+            cur_x, cur_y, row_h = 0.0, 0.0, 0.0
+            max_x = 0.0
+            for i, m in enumerate(macros):
+                if i > 0 and i % cols == 0:
+                    cur_x = 0.0
+                    cur_y += row_h + 2.8
+                    row_h = 0.0
+                mw, mh = float(m["w"]), float(m["h"])
+                mboxes.append(
+                    (m["name"], cur_x, cur_y, cur_x + mw, cur_y + mh,
+                     m["pins"], m.get("pin_shapes", []), m.get("obs_shapes", []))
+                )
+                cur_x += mw + 1.8
+                row_h = max(row_h, mh)
+                max_x = max(max_x, cur_x)
+            for idx, lk in enumerate(lef_ov.get("layers", [])):
+                layer_entries.append((lk, _layer_color_for(lk, idx), 0))
+            vbx = (-2.0, -2.0, max_x + 2.0, cur_y + row_h + 4.0)
+            return {
+                "has_layout": True,
+                "source": "lef",
+                "die": vbx,
+                "view_box": vbx,
+                "rows": [],
+                "blockages": [],
+                "cells": [],
+                "lef_macros": mboxes,
+                "def_comps": [],
+                "def_pins": [],
+                "tracks": [],
+                "gds_shapes": [],
+                "gds_srefs": [],
+                "flightline": [],
+                "layer_entries": layer_entries,
+                "obj_counts": {
+                    "cells": len(mboxes),
+                    "ports": sum(m[5] for m in mboxes),
+                    "blockages": sum(len(m[7]) for m in mboxes),
+                },
+            }
+        return {
+            "has_layout": False, "source": "none", "die": None,
+            "view_box": (0.0, 0.0, 800.0, 420.0),
+            "rows": [], "blockages": [], "cells": [], "layer_entries": [], "obj_counts": {},
+        }
+
+    rows = []
+    if phy.num_rows > 0:
+        for r in range(min(phy.num_rows, 500)):
+            x0 = float(phy.row_x0[r])
+            y0 = float(phy.row_y[r])
+            ns = int(phy.row_num_sites[r])
+            w = float(phy.row_site_w[r]) * float(ns)
+            h = max(0.5, float(phy.row_site_h[r]))
+            rows.append((x0, y0, x0 + w, y0 + h, ns))
+    elif def_ov:
+        rows = [(r[0], r[1], r[2], r[3], 1) for r in def_ov["rows"][:500]]
+
+    blockages = [
+        (
+            float(phy.blockage_x0[b]), float(phy.blockage_y0[b]),
+            float(phy.blockage_x1[b]), float(phy.blockage_y1[b]),
+        )
+        for b in range(min(phy.num_blockages, 500))
+    ]
+    spare_set = {
+        int(phy.spare_pool_ids[i])
+        for i in range(len(phy.spare_pool_ids))
+        if int(phy.spare_pool_ids[i]) != INVALID_ID
+    }
+    row_h = float(phy.row_site_h[0]) if phy.num_rows > 0 else 1.71
+    site_w = float(phy.row_site_w[0]) if phy.num_rows > 0 else 0.4
+    cells = []
+    inst_xy: dict[int, tuple[float, float]] = {}
+    min_x, min_y = math.inf, math.inf
+    max_x, max_y = -math.inf, -math.inf
+
+    for pidx in range(min(phy.num_placements, max_cells)):
+        if int(phy.inst_alive[pidx]) == 0:
+            continue
+        iid = int(phy.inst_id[pidx])
+        if iid == INVALID_ID or iid >= nl.num_insts or int(nl.inst_alive[iid]) == 0:
+            continue
+        x = float(phy.inst_x[pidx])
+        y = float(phy.inst_y[pidx])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        cid = int(nl.inst_lib_cell_id[iid])
+        area = float(lib.cell_area[cid]) if cid != INVALID_ID and cid < lib.num_cells else 0.0
+        cw = max(site_w, area / row_h) if (area > 0.0 and row_h > 0.0) else site_w * 3.0
+        ch = row_h if row_h > 0.0 else 1.71
+        iflags = int(nl.inst_flags[iid])
+        is_seq = bool(iflags & int(InstFlags.SEQ))
+        is_spare = iid in spare_set or bool(iflags & int(InstFlags.SPARE))
+        cells.append((iid, x, y, x + cw, y + ch, is_seq, is_spare))
+        inst_xy[iid] = (x + cw * 0.5, y + ch * 0.5)
+        min_x, min_y = min(min_x, x), min(min_y, y)
+        max_x, max_y = max(max_x, x + cw), max(max_y, y + ch)
+
+    def_comps = def_ov["comps"][:max_cells] if (def_ov and not cells) else []
+    def_pins = def_ov["pins"] if def_ov else []
+    tracks = def_ov["tracks"] if def_ov else []
+    for c in def_comps:
+        min_x, min_y = min(min_x, c["x0"]), min(min_y, c["y0"])
+        max_x, max_y = max(max_x, c["x1"]), max(max_y, c["y1"])
+    if die is not None:
+        min_x, min_y = min(min_x, die[0]), min(min_y, die[1])
+        max_x, max_y = max(max_x, die[2]), max(max_y, die[3])
+    if math.isfinite(min_x):
+        pad = max(2.0, (max_x - min_x) * 0.03)
+        view_box = (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
+    else:
+        view_box = die or (0.0, 0.0, 100.0, 100.0)
+
+    if def_ov:
+        for idx, lk in enumerate(def_ov.get("layers", [])):
+            cnt = sum(1 for pt in def_pins if pt["layer"] == lk) + sum(
+                1 for tr in tracks if tr["layer"] == lk
+            )
+            layer_entries.append((lk, _layer_color_for(lk, idx), cnt))
+
+    flightline: list[tuple[float, float]] = []
+    if path_data:
+        seen_iid: set[int] = set()
+        for sg in path_data.get("stages", ()):
+            iid = int(sg["inst_id"])
+            if iid in inst_xy and iid not in seen_iid:
+                seen_iid.add(iid)
+                flightline.append(inst_xy[iid])
+
+    n_seq = sum(1 for c in def_comps if c["is_seq"]) + sum(1 for c in cells if c[5])
+    n_std = sum(1 for c in def_comps if not c["is_seq"]) + sum(1 for c in cells if not c[5])
+    return {
+        "has_layout": True,
+        "source": "def",
+        "die": die or view_box,
+        "view_box": view_box,
+        "rows": rows,
+        "blockages": blockages,
+        "cells": cells,
+        "def_comps": def_comps,
+        "def_pins": def_pins,
+        "tracks": tracks,
+        "lef_macros": [],
+        "gds_shapes": [],
+        "gds_srefs": [],
+        "flightline": flightline,
+        "layer_entries": layer_entries,
+        "obj_counts": {
+            "die": 1,
+            "rows": len(rows),
+            "blockages": len(blockages),
+            "cells": n_std,
+            "seq": n_seq,
+            "ports": len(def_pins),
+            "nets": def_ov.get("net_count", 0) if def_ov else 0,
+        },
+    }
+
+
+def _gui_histogram_bins(
+    session: ShellSession, bound: str = "late", num_bins: int = 16
+) -> dict[str, Any]:
+    """Compute endpoint slack histogram bins for the black CAD timing view."""
+    if session.tg_state is None:
+        return {"bins": [], "min_ps": 0.0, "max_ps": 0.0, "count": 0}
+    is_late = bound == "late"
+    slacks = [
+        float(ep.slack_setup_ps if is_late else ep.slack_hold_ps)
+        for ep in session.tg_state.endpoints
+        if not ep.is_false_path
+        and math.isfinite(ep.slack_setup_ps if is_late else ep.slack_hold_ps)
+    ]
+    if not slacks:
+        return {"bins": [], "min_ps": 0.0, "max_ps": 0.0, "count": 0}
+    lo, hi = min(slacks), max(slacks)
+    if lo == hi:
+        lo -= 10.0
+        hi += 10.0
+    n = max(4, min(32, int(num_bins)))
+    step = (hi - lo) / n
+    counts = [0] * n
+    for sv in slacks:
+        idx = min(n - 1, max(0, int((sv - lo) / step)))
+        counts[idx] += 1
+    bins = [
+        {
+            "lo_ps": lo + i * step,
+            "hi_ps": lo + (i + 1) * step,
+            "count": counts[i],
+            "failing": (lo + (i + 1) * step) < 0.0,
+        }
+        for i in range(n)
+    ]
+    return {"bins": bins, "min_ps": lo, "max_ps": hi, "count": len(slacks)}
+
+
+def _build_eda_icons(tk_mod: Any) -> dict[str, Any]:
+    """Generate crisp 16x16 industrial toolbar icons (green / white / black)."""
+    pal = {
+        ".": None,
+        "k": "#111611",
+        "g": "#0E6F3A",
+        "b": "#22C55E",
+        "l": "#D4EBE0",
+        "w": "#FFFFFF",
+        "s": "#5B695B",
+    }
+    patterns: dict[str, tuple[str, ...]] = {
+        "open_lib": (
+            "................",
+            "..kkkkkkkkkk....",
+            ".kwwwwwwwwwwk...",
+            ".kwggggggggwk...",
+            ".kwwwwwwwwwwk...",
+            ".kwkkkkkkkkwk...",
+            ".kwwwwwwwwwwk...",
+            ".kwggggggggwk...",
+            ".kwwwwwwwwwwk...",
+            ".kwkkkkkkkkwk...",
+            ".kwwwwwwwwwwk...",
+            ".kggggggggggk...",
+            "..kkkkkkkkkk....",
+            "................",
+            "................",
+            "................",
+        ),
+        "open_netlist": (
+            "................",
+            "....kkkkkkk.....",
+            "....kwwwwwkk....",
+            ".kkkkwggwwwkk...",
+            "....kwggggwwkk..",
+            "....kwggggwwwkkk",
+            "....kwggggwwkk..",
+            ".kkkkwggwwwkk...",
+            "....kwwwwwkk....",
+            "....kkkkkkk.....",
+            "................",
+            "....s..s..s.....",
+            "...ggggggggg....",
+            "................",
+            "................",
+            "................",
+        ),
+        "open_sdc": (
+            "................",
+            "................",
+            "..gggg...gggg...",
+            "..g..g...g..g...",
+            "..g..g...g..g...",
+            "..g..g...g..g...",
+            "..g..ggggg..ggg.",
+            "................",
+            ".kkkkkkkkkkkkkk.",
+            "...s...s...s....",
+            "..kk...kk..kk...",
+            "...s...s...s....",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "bind": (
+            "................",
+            "................",
+            "..kkkkk.........",
+            ".klllllkk.......",
+            ".kllk..kggggg...",
+            ".klllllkgbbbgk..",
+            "..kkkkk.kg.bgk..",
+            "........kggggk..",
+            ".....kkkk..kkk..",
+            "....kllllk......",
+            "....kll..k......",
+            "....kkkkkk......",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "save": (
+            "................",
+            ".kkkkkkkkkkkk...",
+            ".kggwwwwwggkwk..",
+            ".kggwwgwwggkwwk.",
+            ".kggwwwwwggkkkk.",
+            ".kggggggggggggk.",
+            ".kggggggggggggk.",
+            ".kgkkkkkkkkkkgk.",
+            ".kgkwwwwwwwwkgk.",
+            ".kgkwggggggwkgk.",
+            ".kgkwwwwwwwwkgk.",
+            ".kgkwggggggwkgk.",
+            ".kgkwwwwwwwwkgk.",
+            ".kkkkkkkkkkkkkk.",
+            "................",
+            "................",
+        ),
+        "sta": (
+            "................",
+            "...k............",
+            "...kk...........",
+            "...kgk..........",
+            "...kggk.........",
+            "...kggbk........",
+            "...kggbbk.......",
+            "...kggbbbk......",
+            "...kggbbk.......",
+            "...kggbk........",
+            "...kggk.........",
+            "...kgk..........",
+            "...kk...........",
+            "...k............",
+            "................",
+            "................",
+        ),
+        "drc": (
+            "................",
+            "..kkkkkkkkkkkk..",
+            ".kggggggggggggk.",
+            ".kgwwwwwwwwwwgk.",
+            ".kgwwkkkkkkwwgk.",
+            ".kgwwkggggkwwgk.",
+            ".kgwwkggggkwwgk.",
+            ".kgwwkggggkwwgk.",
+            "..kgwkggggkwgk..",
+            "..kgwkkkkkkwgk..",
+            "...kgwwwwwwgk...",
+            "....kgwwwwgk....",
+            ".....kggggk.....",
+            "......kkkk......",
+            "................",
+            "................",
+        ),
+        "zoom_in": (
+            "................",
+            "...kkkkk........",
+            "..kwwwwwk.......",
+            ".kwwkgwwwk......",
+            ".kwwkgwwwk......",
+            ".kwkgggkwk......",
+            ".kwwkgwwwk......",
+            ".kwwkgwwwk......",
+            "..kwwwwwk.......",
+            "...kkkkkk.......",
+            "........kk......",
+            ".........kk.....",
+            "..........kk....",
+            "...........kk...",
+            "................",
+            "................",
+        ),
+        "zoom_out": (
+            "................",
+            "...kkkkk........",
+            "..kwwwwwk.......",
+            ".kwwwwwwwk......",
+            ".kwwwwwwwk......",
+            ".kwgggggwk......",
+            ".kwwwwwwwk......",
+            ".kwwwwwwwk......",
+            "..kwwwwwk.......",
+            "...kkkkkk.......",
+            "........kk......",
+            ".........kk.....",
+            "..........kk....",
+            "...........kk...",
+            "................",
+            "................",
+        ),
+        "fit": (
+            "................",
+            ".kkkkk....kkkkk.",
+            ".k............k.",
+            ".k..gggggggg..k.",
+            ".k..gllllllg..k.",
+            "....gllllllg....",
+            "....gllggllg....",
+            "....gllggllg....",
+            "....gllllllg....",
+            ".k..gllllllg..k.",
+            ".k..gggggggg..k.",
+            ".k............k.",
+            ".kkkkk....kkkkk.",
+            "................",
+            "................",
+            "................",
+        ),
+        "grid": (
+            "................",
+            "..k..k..k..k..k.",
+            "................",
+            "................",
+            "..k..g..k..g..k.",
+            "................",
+            "................",
+            "..k..k..g..k..k.",
+            "................",
+            "................",
+            "..k..g..k..g..k.",
+            "................",
+            "................",
+            "..k..k..k..k..k.",
+            "................",
+            "................",
+        ),
+        "schematic": (
+            "................",
+            "................",
+            ".kkkk......kkkk.",
+            ".kggkggggggkggk.",
+            ".kggk......kggk.",
+            ".kkkk..kk..kkkk.",
+            ".......kgk......",
+            ".....ggggg......",
+            ".....g...kggk...",
+            ".kkkkk...kbbk...",
+            ".klllk...kbbk...",
+            ".kkkkk...kkkk...",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "layout": (
+            "................",
+            ".kkkkkkkkkkkkkk.",
+            ".kgggggkwkbbbbk.",
+            ".kgggggkwkbbbbk.",
+            ".kgggggkwkkkkkk.",
+            ".kkkkkkkkwkgllk.",
+            ".klllkgggwkgllk.",
+            ".klllkgggwkgllk.",
+            ".kkkkkkkkwkkkkk.",
+            ".kggggggggklllk.",
+            ".kggggggggklllk.",
+            ".kkkkkkkkkkkkkk.",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "hist": (
+            "................",
+            ".k..............",
+            ".k.......gg.....",
+            ".k.......gg.....",
+            ".k...gg..gg.....",
+            ".k...gg..gg..bb.",
+            ".k...gg..gg..bb.",
+            ".k.kkgg..gg..bb.",
+            ".k.kkgg..gg..bb.",
+            ".k.kkgg..gg..bb.",
+            ".k.kkgg..gg..bb.",
+            ".k.kkgg..gg..bb.",
+            ".kkkkkkkkkkkkkk.",
+            "................",
+            "................",
+            "................",
+        ),
+        "select": (
+            "................",
+            "..k.............",
+            "..kk............",
+            "..kwk...........",
+            "..kwwk..........",
+            "..kwwwk.........",
+            "..kwwwwk........",
+            "..kwwwwwk.......",
+            "..kwwwwwwk......",
+            "..kwwwkkkkk.....",
+            "..kwkgk.........",
+            "..kk.kgk........",
+            "..k...kgk.......",
+            ".......kk.......",
+            "................",
+            "................",
+        ),
+        "pan": (
+            "................",
+            ".......kk.......",
+            "......kggk......",
+            ".....kggggk.....",
+            ".......kk.......",
+            "..k....kk....k..",
+            ".kgkkkkkkkkkkgk.",
+            ".kggggggggggggk.",
+            ".kgkkkkkkkkkkgk.",
+            "..k....kk....k..",
+            ".......kk.......",
+            ".....kggggk.....",
+            "......kggk......",
+            ".......kk.......",
+            "................",
+            "................",
+        ),
+        "clear": (
+            "................",
+            "................",
+            "..kk........kk..",
+            "..kkk......kkk..",
+            "...kkk....kkk...",
+            "....kkk..kkk....",
+            ".....kkkkkk.....",
+            "......kkkk......",
+            ".....kkkkkk.....",
+            "....kkk..kkk....",
+            "...kkk....kkk...",
+            "..kkk......kkk..",
+            "..kk........kk..",
+            "................",
+            "................",
+            "................",
+        ),
+        "refresh": (
+            "................",
+            ".....kkkkkk.....",
+            "...kkggggggkk...",
+            "..kgg......ggk..",
+            "..kg...g....gk..",
+            ".kgg...gg....k..",
+            ".kg..ggggg......",
+            ".kg....gg...kgk.",
+            ".kgg...g....ggk.",
+            "..kg.......ggg..",
+            "..kgg.....ggg...",
+            "...kkggggggkk...",
+            ".....kkkkkk.....",
+            "................",
+            "................",
+            "................",
+        ),
+        "fanin": (
+            "................",
+            ".gg.............",
+            ".gg.ggggg.......",
+            "....g...g.kkkk..",
+            ".gg.g...g.kggk..",
+            ".gg.g...g.kggk..",
+            "....g...g.kggk..",
+            ".gg.ggggg.kkkk..",
+            ".gg.............",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "ruler": (
+            "................",
+            "................",
+            ".kkkkkkkkkkkkkk.",
+            ".kgwwgwwgwwgwwk.",
+            ".kgwwkwwkwwkwwk.",
+            ".kgwwkwwkwwkwwk.",
+            ".kgwwwwwkwwwwwk.",
+            ".kkkkkkkkkkkkkk.",
+            "................",
+            ".g..gggggggg..g.",
+            ".gg.g..bb..g.gg.",
+            ".g..gggggggg..g.",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "zoom_box": (
+            "................",
+            ".kk.kk.kk.kk.k..",
+            ".k...........k..",
+            ".............k..",
+            ".k..ggggg....k..",
+            ".k..gwwwg....k..",
+            "....gwgwg.......",
+            ".k..gwwwg....k..",
+            ".k..ggggg....k..",
+            "...........k.k..",
+            ".k..........kk..",
+            ".kk.kk.kk.kk.k..",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+        "fanout": (
+            "................",
+            ".............gg.",
+            ".......ggggg.gg.",
+            ".kkkk..g...g....",
+            ".kggk..g...g.gg.",
+            ".kggk..g...g.gg.",
+            ".kggk..g...g....",
+            ".kkkk..ggggg.gg.",
+            ".............gg.",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+        ),
+    }
+    icons: dict[str, Any] = {}
+    for name, rows in patterns.items():
+        img = tk_mod.PhotoImage(width=16, height=16)
+        for y, row in enumerate(rows):
+            for x, ch in enumerate(row):
+                color = pal[ch]
+                if color is None:
+                    img.transparency_set(x, y, True)
+                else:
+                    img.put(color, to=(x, y))
+        icons[name] = img
+    return icons
+
+
+def _draw_and_body(
+    canvas: Any, x0: float, y0: float, x1: float, y1: float,
+    fill: str, outline: str, lw: int,
+) -> None:
+    """Draw exact IEEE AND body (flat back, straight rails, exact semicircular cap)."""
+    h = max(4.0, y1 - y0)
+    w = max(4.0, x1 - x0)
+    r = min(h * 0.5, w * 0.58)
+    xc = max(x0, x1 - r)
+    cy = (y0 + y1) * 0.5
+    pts = [x0, y0, xc, y0]
+    for i in range(17):
+        ang = -math.pi * 0.5 + (math.pi * i / 16.0)
+        pts.extend((xc + math.cos(ang) * r, cy + math.sin(ang) * (h * 0.5)))
+    pts.extend([x0, y1])
+    canvas.create_polygon(*pts, fill=fill, outline=outline, width=lw, smooth=False)
+
+
+def _draw_or_body(
+    canvas: Any, x0: float, y0: float, x1: float, y1: float,
+    fill: str, outline: str, lw: int, *, xor: bool = False,
+) -> None:
+    """Draw exact IEEE OR/XOR body with smooth cubic curves matching fc_shell."""
+    h = max(4.0, y1 - y0)
+    w = max(4.0, x1 - x0)
+    ym = (y0 + y1) * 0.5
+    pts: list[float] = [x0, y0]
+    # Top cubic Bezier from (x0, y0) to tip (x1, ym)
+    for i in range(1, 13):
+        u = i / 12.0
+        iu = 1.0 - u
+        bx = (iu ** 3) * x0 + 3 * (iu ** 2) * u * (x0 + w * 0.55) + (
+            3 * iu * (u ** 2) * (x0 + w * 0.88)
+        ) + (u ** 3) * x1
+        by = (iu ** 3) * y0 + 3 * (iu ** 2) * u * y0 + (
+            3 * iu * (u ** 2) * (y0 + h * 0.22)
+        ) + (u ** 3) * ym
+        pts.extend((bx, by))
+    # Bottom cubic Bezier from tip (x1, ym) to (x0, y1)
+    for i in range(1, 13):
+        u = i / 12.0
+        iu = 1.0 - u
+        bx = (iu ** 3) * x1 + 3 * (iu ** 2) * u * (x0 + w * 0.88) + (
+            3 * iu * (u ** 2) * (x0 + w * 0.55)
+        ) + (u ** 3) * x0
+        by = (iu ** 3) * ym + 3 * (iu ** 2) * u * (y1 - h * 0.22) + (
+            3 * iu * (u ** 2) * y1
+        ) + (u ** 3) * y1
+        pts.extend((bx, by))
+    # Concave left arc back to (x0, y0)
+    for i in range(1, 12):
+        u = 1.0 - i / 12.0
+        pts.extend((x0 + _or_back_offset(u, w), y0 + h * u))
+    canvas.create_polygon(*pts, fill=fill, outline=outline, width=lw, smooth=False)
+    if xor:
+        gap = max(3.5, w * 0.14)
+        xarc: list[float] = []
+        for i in range(13):
+            u = i / 12.0
+            xarc.extend((x0 - gap + _or_back_offset(u, w), y0 + h * u))
+        canvas.create_line(*xarc, fill=outline, width=lw)
+
+
+def _draw_bubble(
+    canvas: Any, cx: float, cy: float, r: float, outline: str, bg: str, lw: int,
+) -> None:
+    canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=bg, outline=outline, width=lw)
+
+
+def _draw_gate_symbol(
+    canvas: Any,
+    sym: dict[str, Any],
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    fill: str,
+    outline: str,
+    lw: int,
+    t: dict[str, str],
+    *,
+    is_sel: bool,
+    in_pin: str,
+    out_pin: str,
+    sc: float,
+    f_mono_sm: Any,
+    show_lbl: bool,
+    node: dict[str, Any] | None = None,
+    w2s: Callable[[float, float], tuple[float, float]] | None = None,
+    pin_hit_out: list[dict[str, Any]] | None = None,
+    hov_pin_id: int = INVALID_ID,
+    sel_pin_id: int = INVALID_ID,
+) -> None:
+    """Render authentic IEEE/MIL-STD gates with EVERY real pin wired cleanly."""
+    kind = sym["kind"]
+    w = max(12.0, x1 - x0)
+    h = max(12.0, y1 - y0)
+    ym = (y0 + y1) * 0.5
+    bub_r = max(2.6, min(4.2, h * 0.068))
+    stub_px = max(10.0, (22.0 * sc) if w2s is not None else min(22.0, w * 0.17))
+    stub_px = min(stub_px, w * 0.22)
+    gx0 = x0 + stub_px
+    gx1 = x1 - stub_px
+    body_w = max(12.0, gx1 - gx0)
+    inv_out = bool(sym.get("inv_out"))
+    body_r = (gx1 - bub_r * 2.0) if inv_out else gx1
+    active_col = t["layer_crit"] if is_sel else t["layer_net"]
+    side_col = t["layer_cell"]
+    dot_r = max(1.6, min(2.6, sc * 2.1))
+
+    def _pin_screen(p: dict[str, Any], fallback_x: float, fallback_y: float) -> tuple[float, float]:
+        if node is not None and w2s is not None:
+            anc = node.get("pin_anchors", {}).get(p["short"])
+            if anc is not None:
+                return w2s(anc["x"], anc["y"])
+        return fallback_x, fallback_y
+
+    def _record_pin(p: dict[str, Any], px: float, py: float) -> None:
+        if pin_hit_out is None:
+            return
+        is_hi = (p["id"] == hov_pin_id) or (p["id"] == sel_pin_id)
+        if is_hi:
+            canvas.create_rectangle(
+                px - 4, py - 4, px + 4, py + 4,
+                outline=t["layer_crit"], fill=t["layer_clk"], width=1,
+            )
+        else:
+            canvas.create_oval(
+                px - dot_r, py - dot_r, px + dot_r, py + dot_r,
+                fill=t["layer_clk"] if p.get("is_path") else t["layer_net"],
+                outline="",
+            )
+        pin_hit_out.append(
+            {
+                "x": px, "y": py, "id": p["id"], "short": p["short"],
+                "name": p["name"], "dir": p["dir"],
+                "net_short": p.get("net_short", ""),
+                "net_id": p.get("net_id", INVALID_ID),
+                "is_clk": p.get("is_clk", False),
+            }
+        )
+
+    if kind == "port":
+        tip = min(w * 0.28, 9.0 * min(1.3, sc))
+        canvas.create_polygon(
+            x0, y0, x1 - tip, y0, x1, ym, x1 - tip, y1, x0, y1,
+            fill=fill, outline=outline, width=lw,
+        )
+        return
+
+    left_ins = list(node.get("left_ins", ())) if node else []
+    aux_pins = list(node.get("aux_pins", ())) if node else []
+    out_pins = list(node.get("out_pins", ())) if node else []
+
+    if kind in ("dff", "box"):
+        canvas.create_rectangle(gx0, y0, gx1, y1, fill=fill, outline=outline, width=lw)
+        for k, p in enumerate(left_ins):
+            py_fb = y0 + h * (
+                0.5 if len(left_ins) == 1 else (0.19 + 0.62 * k / (len(left_ins) - 1))
+            )
+            sx, sy = _pin_screen(p, x0, py_fb)
+            col = active_col if p["short"] == in_pin else side_col
+            if p.get("is_clk") and kind == "dff":
+                sz = max(3.5, min(6.0, h * 0.085))
+                canvas.create_polygon(
+                    gx0, sy - sz, gx0 + sz * 1.35, sy, gx0, sy + sz,
+                    fill="", outline=t["layer_clk"], width=1,
+                )
+            stop_x = (gx0 - bub_r * 2.0) if p.get("is_inv") else gx0
+            canvas.create_line(sx, sy, stop_x, sy, fill=col, width=1)
+            if p.get("is_inv"):
+                _draw_bubble(canvas, gx0 - bub_r, sy, bub_r, outline, "#000000", 1)
+            if show_lbl and sc >= 0.45:
+                canvas.create_text(
+                    gx0 + (8 if (p.get("is_clk") and kind == "dff") else 4),
+                    sy, text=p["short"], fill=t["layer_delay"], font=f_mono_sm, anchor="w",
+                )
+            _record_pin(p, sx, sy)
+        for k, p in enumerate(aux_pins):
+            px_fb = gx0 + body_w * ((k + 1) / (len(aux_pins) + 1))
+            sx, sy = _pin_screen(p, px_fb, y1 + 8.0)
+            stop_y = (y1 + bub_r * 2.0) if p.get("is_inv") else y1
+            canvas.create_line(sx, sy, sx, stop_y, fill=side_col, width=1)
+            if p.get("is_inv"):
+                _draw_bubble(canvas, sx, y1 + bub_r, bub_r * 0.9, outline, "#000000", 1)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(
+                    sx, y1 - 3, text=p["short"], fill=t["layer_delay"],
+                    font=f_mono_sm, anchor="s",
+                )
+            _record_pin(p, sx, sy)
+        for k, p in enumerate(out_pins):
+            py_fb = y0 + h * (
+                0.5 if len(out_pins) == 1 else (0.28 + 0.44 * k / (len(out_pins) - 1))
+            )
+            sx, sy = _pin_screen(p, x1, py_fb)
+            col = active_col if p["short"] == out_pin else side_col
+            start_x = (gx1 + bub_r * 2.0) if p.get("is_inv") else gx1
+            canvas.create_line(start_x, sy, sx, sy, fill=col, width=1)
+            if p.get("is_inv"):
+                _draw_bubble(canvas, gx1 + bub_r, sy, bub_r, outline, "#000000", lw)
+            if show_lbl and sc >= 0.45:
+                canvas.create_text(
+                    gx1 - 4, sy, text=p["short"], fill=t["layer_delay"],
+                    font=f_mono_sm, anchor="e",
+                )
+            _record_pin(p, sx, sy)
+        return
+
+    # Combinational standard-cell IEEE/MIL-STD symbols with exact pin connections!
+    if kind in ("inv", "buf"):
+        canvas.create_polygon(
+            gx0, y0 + h * 0.12, body_r, ym, gx0, y1 - h * 0.12,
+            fill=fill, outline=outline, width=lw,
+        )
+        if inv_out:
+            _draw_bubble(canvas, body_r + bub_r, ym, bub_r, outline, "#000000", lw)
+        if left_ins:
+            p = left_ins[0]
+            sx, sy = _pin_screen(p, x0, ym)
+            canvas.create_line(sx, sy, gx0, sy, fill=active_col, width=1)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(sx + 2, sy - 7, text=p["short"], fill=t["layer_delay"],
+                                   font=f_mono_sm, anchor="w")
+            _record_pin(p, sx, sy)
+        else:
+            canvas.create_line(x0, ym, gx0, ym, fill=active_col, width=1)
+        canvas.create_line(gx1, ym, x1, ym, fill=active_col, width=1)
+        if out_pins:
+            _record_pin(out_pins[0], x1, ym)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(x1 - 2, ym - 7, text=out_pins[0]["short"],
+                                   fill=t["layer_delay"], font=f_mono_sm, anchor="e")
+        return
+
+    if kind in ("and", "nand"):
+        _draw_and_body(canvas, gx0, y0 + h * 0.08, body_r, y1 - h * 0.08, fill, outline, lw)
+        if inv_out:
+            _draw_bubble(canvas, body_r + bub_r, ym, bub_r, outline, "#000000", lw)
+        pins_draw = left_ins or [
+            {"id": INVALID_ID, "short": in_pin, "name": in_pin, "dir": "in",
+             "is_inv": bool(sym.get("inv_in"))}
+        ]
+        for k, p in enumerate(pins_draw):
+            py_fb = y0 + h * (
+                0.5 if len(pins_draw) == 1 else (0.19 + 0.62 * k / (len(pins_draw) - 1))
+            )
+            sx, sy = _pin_screen(p, x0, py_fb)
+            col = active_col if p["short"] == in_pin else side_col
+            stop_x = (gx0 - bub_r * 2.0) if p.get("is_inv") else gx0
+            canvas.create_line(sx, sy, stop_x, sy, fill=col, width=1)
+            if p.get("is_inv"):
+                _draw_bubble(canvas, gx0 - bub_r, sy, bub_r, outline, "#000000", 1)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(sx + 1, sy - 7, text=p["short"], fill=t["layer_delay"],
+                                   font=f_mono_sm, anchor="w")
+            _record_pin(p, sx, sy)
+        canvas.create_line(gx1, ym, x1, ym, fill=active_col, width=1)
+        if out_pins:
+            _record_pin(out_pins[0], x1, ym)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(x1 - 1, ym - 7, text=out_pins[0]["short"],
+                                   fill=t["layer_delay"], font=f_mono_sm, anchor="e")
+        return
+
+    if kind in ("or", "nor", "xor", "xnor"):
+        is_xor = kind in ("xor", "xnor")
+        xor_gap = max(3.5, body_w * 0.14) if is_xor else 0.0
+        ox0 = gx0 + xor_gap
+        ow = max(10.0, body_r - ox0)
+        _draw_or_body(
+            canvas, ox0, y0 + h * 0.08, body_r, y1 - h * 0.08, fill, outline, lw, xor=is_xor
+        )
+        if inv_out:
+            _draw_bubble(canvas, body_r + bub_r, ym, bub_r, outline, "#000000", lw)
+        pins_draw = left_ins or [
+            {"id": INVALID_ID, "short": in_pin, "name": in_pin, "dir": "in",
+             "is_inv": bool(sym.get("inv_in"))}
+        ]
+        by0, by1 = y0 + h * 0.08, y1 - h * 0.08
+        for k, p in enumerate(pins_draw):
+            py_fb = y0 + h * (
+                0.5 if len(pins_draw) == 1 else (0.19 + 0.62 * k / (len(pins_draw) - 1))
+            )
+            sx, sy = _pin_screen(p, x0, py_fb)
+            u = max(0.0, min(1.0, (sy - by0) / max(1.0, by1 - by0)))
+            hit_x = gx0 + _or_back_offset(u, ow)
+            stop_x = (hit_x - bub_r * 2.0) if p.get("is_inv") else hit_x
+            col = active_col if p["short"] == in_pin else side_col
+            canvas.create_line(sx, sy, stop_x, sy, fill=col, width=1)
+            if p.get("is_inv"):
+                _draw_bubble(canvas, hit_x - bub_r, sy, bub_r, outline, "#000000", 1)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(sx + 1, sy - 7, text=p["short"], fill=t["layer_delay"],
+                                   font=f_mono_sm, anchor="w")
+            _record_pin(p, sx, sy)
+        canvas.create_line(gx1, ym, x1, ym, fill=active_col, width=1)
+        if out_pins:
+            _record_pin(out_pins[0], x1, ym)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(x1 - 1, ym - 7, text=out_pins[0]["short"],
+                                   fill=t["layer_delay"], font=f_mono_sm, anchor="e")
+        return
+
+    if kind in ("aoi", "ao", "oai", "oa"):
+        # Unified 2-stage compound silhouette matching fc_shell U6102 (seamless seam)!
+        first_is_and = kind.startswith("ao")
+        grp_lists = (
+            node.get("compound_groups")
+            if (node and node.get("compound_groups"))
+            else _split_compound_pins(left_ins, sym.get("groups", (2, 1)))[0]
+        )
+        n_grp = max(1, len(grp_lists))
+        slot_h = (h * 0.90) / n_grp
+        mid_x = gx0 + body_w * 0.46
+        st2_x0 = mid_x - 3.0 if first_is_and else mid_x
+        st2_y0 = y0 + h * 0.08
+        st2_y1 = y1 - h * 0.08
+        st2_w = max(12.0, body_r - st2_x0)
+
+        # Draw stage-2 gate FIRST so sub-gates join seamlessly flush into its curved back!
+        if first_is_and:
+            _draw_or_body(canvas, st2_x0, st2_y0, body_r, st2_y1, fill, outline, lw)
+        else:
+            _draw_and_body(canvas, st2_x0, st2_y0, body_r, st2_y1, fill, outline, lw)
+
+        for gi, gpins in enumerate(grp_lists):
+            gy0 = y0 + h * 0.05 + gi * slot_h + 2.0
+            gy1 = gy0 + slot_h - 4.0
+            gym = (gy0 + gy1) * 0.5
+            u2 = max(0.0, min(1.0, (gym - st2_y0) / max(1.0, st2_y1 - st2_y0)))
+            join_x = (st2_x0 + _or_back_offset(u2, st2_w)) if first_is_and else st2_x0
+            if len(gpins) <= 1:
+                if gpins:
+                    p = gpins[0]
+                    sx, sy = _pin_screen(p, x0, gym)
+                    stop_x = (gx0 - bub_r * 2.0) if p.get("is_inv") else join_x
+                    col = active_col if p["short"] == in_pin else side_col
+                    if p.get("is_inv"):
+                        canvas.create_line(sx, sy, stop_x, sy, fill=col, width=1)
+                        _draw_bubble(canvas, gx0 - bub_r, sy, bub_r * 0.9, outline, "#000000", 1)
+                        canvas.create_line(gx0, sy, join_x, sy, fill=col, width=1)
+                    else:
+                        canvas.create_line(sx, sy, join_x, sy, fill=col, width=1)
+                    if show_lbl and sc >= 0.48:
+                        canvas.create_text(sx + 1, sy - 7, text=p["short"], fill=t["layer_delay"],
+                                           font=f_mono_sm, anchor="w")
+                    _record_pin(p, sx, sy)
+                continue
+
+            sub_r = join_x + (1.0 if first_is_and else 0.0)
+            if first_is_and:
+                _draw_and_body(canvas, gx0, gy0, sub_r, gy1, fill, outline, lw)
+            else:
+                _draw_or_body(canvas, gx0, gy0, sub_r, gy1, fill, outline, lw)
+            sub_w = max(8.0, sub_r - gx0)
+            for k, p in enumerate(gpins):
+                py_fb = gy0 + (gy1 - gy0) * (0.28 + 0.44 * k / (len(gpins) - 1))
+                sx, sy = _pin_screen(p, x0, py_fb)
+                if first_is_and:
+                    hit_x = gx0
+                else:
+                    us = max(0.0, min(1.0, (sy - gy0) / max(1.0, gy1 - gy0)))
+                    hit_x = gx0 + _or_back_offset(us, sub_w)
+                stop_x = (hit_x - bub_r * 1.8) if p.get("is_inv") else hit_x
+                col = active_col if p["short"] == in_pin else side_col
+                canvas.create_line(sx, sy, stop_x, sy, fill=col, width=1)
+                if p.get("is_inv"):
+                    _draw_bubble(canvas, hit_x - bub_r * 0.9, sy, max(2.2, bub_r * 0.85),
+                                 outline, "#000000", 1)
+                if show_lbl and sc >= 0.48:
+                    canvas.create_text(sx + 1, sy - 7, text=p["short"], fill=t["layer_delay"],
+                                       font=f_mono_sm, anchor="w")
+                _record_pin(p, sx, sy)
+
+        if inv_out:
+            _draw_bubble(canvas, body_r + bub_r, ym, bub_r, outline, "#000000", lw)
+        canvas.create_line(gx1, ym, x1, ym, fill=active_col, width=1)
+        if out_pins:
+            _record_pin(out_pins[0], x1, ym)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(x1 - 1, ym - 7, text=out_pins[0]["short"],
+                                   fill=t["layer_delay"], font=f_mono_sm, anchor="e")
+        return
+
+    if kind == "mux":
+        canvas.create_polygon(
+            gx0, y0 + h * 0.08, body_r, y0 + h * 0.24,
+            body_r, y1 - h * 0.24, gx0, y1 - h * 0.08,
+            fill=fill, outline=outline, width=lw,
+        )
+        for k, p in enumerate(left_ins):
+            py_fb = y0 + h * (0.28 + 0.44 * k / max(1, len(left_ins) - 1))
+            sx, sy = _pin_screen(p, x0, py_fb)
+            col = active_col if p["short"] == in_pin else side_col
+            canvas.create_line(sx, sy, gx0, sy, fill=col, width=1)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(sx + 1, sy - 7, text=p["short"], fill=t["layer_delay"],
+                                   font=f_mono_sm, anchor="w")
+            _record_pin(p, sx, sy)
+        for k, p in enumerate(aux_pins):
+            px_fb = gx0 + body_w * ((k + 1) / (len(aux_pins) + 1))
+            sx, sy = _pin_screen(p, px_fb, y1 + 6.0)
+            canvas.create_line(sx, sy, sx, y1 - h * 0.14, fill=side_col, width=1)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(sx, y1 - 3, text=p["short"], fill=t["layer_delay"],
+                                   font=f_mono_sm, anchor="s")
+            _record_pin(p, sx, sy)
+        if inv_out:
+            _draw_bubble(canvas, body_r + bub_r, ym, bub_r, outline, "#000000", lw)
+        canvas.create_line(gx1, ym, x1, ym, fill=active_col, width=1)
+        if out_pins:
+            _record_pin(out_pins[0], x1, ym)
+            if show_lbl and sc >= 0.48:
+                canvas.create_text(x1 - 1, ym - 7, text=out_pins[0]["short"],
+                                   fill=t["layer_delay"], font=f_mono_sm, anchor="e")
+
+
+class _GuiRpcClient:
+    """Client used strictly inside the isolated --gui-worker child process."""
+
+    def __init__(self, sock_path: str) -> None:
+        self.sock_path = sock_path
+        self.time_unit = "ns"
+        self.digits = 4
+
+    def call(self, op: str, **kwargs: Any) -> Any:
+        payload = json.dumps({"op": op, **kwargs}, allow_nan=True) + "\n"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(15.0)
+            cli.connect(self.sock_path)
+            cli.sendall(payload.encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                data = cli.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
+        if not raw:
+            return {"ok": False, "error": "GUI IPC closed."}
+        resp = json.loads(raw)
+        if not resp.get("ok", False):
+            raise ShellError("E_GUI_IPC", str(resp.get("error", "RPC error")))
+        return resp["data"]
+
+    def fmt_time(self, val_ps: float | None) -> str:
+        if val_ps is None or not math.isfinite(val_ps):
+            return "-"
+        scale = 1e-3 if self.time_unit == "ns" else 1.0
+        return f"{val_ps * scale:.{self.digits}f} {self.time_unit}"
+
+    def overview(self) -> dict[str, Any]:
+        ov = self.call("overview")
+        self.time_unit = str(ov.get("time_unit", "ns"))
+        self.digits = int(ov.get("digits", 4))
+        return ov
+
+    def paths(self, bound: str, limit: int = 25) -> list[dict[str, Any]]:
+        return self.call("paths", bound=bound, limit=limit)
+
+    def drc(self, kind_filter: str = "All") -> list[dict[str, Any]]:
+        return self.call("drc", kind=kind_filter)
+
+    def objects(self, kind: str, query: str, limit: int = 300) -> list[dict[str, Any]]:
+        return self.call("objects", kind=kind, q=query, limit=limit)
+
+    def props(self, kind: str, oid: int) -> list[tuple[str, str]]:
+        return [tuple(pair) for pair in self.call("props", kind=kind, id=oid)]
+
+    def histogram(self, bound: str, bins: int = 16) -> dict[str, Any]:
+        return self.call("histogram", bound=bound, bins=bins)
+
+    def layout(self, bound: str, path_idx: int) -> dict[str, Any]:
+        return self.call("layout", bound=bound, path_idx=path_idx)
+
+    def cone_expand(
+        self, pin_id: int, direction: str = "auto", max_hops: int = 1, max_neighbors: int = 8
+    ) -> dict[str, Any]:
+        return self.call(
+            "cone_expand",
+            pin_id=pin_id,
+            direction=direction,
+            max_hops=max_hops,
+            max_neighbors=max_neighbors,
+        )
+
+    def commands(self) -> dict[str, dict[str, Any]]:
+        return self.call("commands")
+
+    def complete(self, before: str, token: str) -> tuple[list[str], str]:
+        res = self.call("complete", before=before, token=token)
+        return list(res["matches"]), str(res["prefix"])
+
+    def exec_cmd(self, cmd: str) -> dict[str, Any]:
+        return self.call("exec", cmd=cmd)
+
+    def poll_events(self) -> list[dict[str, Any]]:
+        return list(self.call("poll_events"))
+
+    def bye(self) -> None:
+        try:
+            self.call("bye")
+        except (OSError, ShellError):
+            return
+
+
+def _handle_gui_rpc(session: ShellSession, handle: _GuiHandle, req: dict[str, Any]) -> Any:
+    op = str(req.get("op", ""))
+    if op == "poll_events":
+        events: list[dict[str, Any]] = []
+        while True:
+            try:
+                events.append(handle.notify_queue.get_nowait())
+            except queue.Empty:
+                break
+        return events
+    if op == "bye":
+        handle.stop_event.set()
+        return "bye"
+
+    with session._lock:
+        if op == "overview":
+            return _gui_overview_data(session)
+        if op == "paths":
+            return _gui_paths_data(
+                session, bound=str(req.get("bound", "late")), limit=int(req.get("limit", 25))
+            )
+        if op == "drc":
+            return _gui_drc_rows(session, str(req.get("kind", "All")))
+        if op == "objects":
+            return _gui_object_rows(
+                session,
+                kind=str(req.get("kind", "inst")),
+                query=str(req.get("q", "")),
+                limit=int(req.get("limit", 300)),
+            )
+        if op == "props":
+            return _gui_property_rows(session, str(req.get("kind", "inst")), int(req.get("id", 0)))
+        if op == "histogram":
+            return _gui_histogram_bins(
+                session, bound=str(req.get("bound", "late")), num_bins=int(req.get("bins", 16))
+            )
+        if op == "layout":
+            bound = str(req.get("bound", "late"))
+            pidx = int(req.get("path_idx", 0))
+            paths = _gui_paths_data(session, bound=bound, limit=25)
+            active = paths[max(0, min(len(paths) - 1, pidx))] if paths else None
+            return _gui_layout_scene(session, active)
+        if op == "cone_expand":
+            return _gui_expand_cone(
+                session,
+                int(req.get("pin_id", INVALID_ID)),
+                direction=str(req.get("direction", "auto")),
+                max_hops=int(req.get("max_hops", 1)),
+                max_neighbors=int(req.get("max_neighbors", 8)),
+            )
+        if op == "commands":
+            return {
+                name: {
+                    "category": sp.category,
+                    "phase": sp.phase,
+                    "live": sp.implemented,
+                    "man": _format_man_page(sp),
+                }
+                for name, sp in sorted(session.registry.items())
+            }
+        if op == "complete":
+            comp = OpenEcoCompleter(session)
+            matches = comp.candidates(str(req.get("before", "")), str(req.get("token", "")))
+            return {"matches": matches, "prefix": comp.common_prefix(matches)}
+        if op == "exec":
+            raw = str(req.get("cmd", "")).strip()
+            if not raw:
+                return {"ok": True, "output": "", "mutated": False, "close_self": False}
+            head = raw.split()[0]
+            if head == "stop_gui":
+                return {
+                    "ok": True,
+                    "output": "Closing Open_Timing_ECO GUI...",
+                    "mutated": False,
+                    "close_self": True,
+                }
+            if head == "run_gui":
+                return {
+                    "ok": True,
+                    "output": "Open_Timing_ECO GUI is already running.",
+                    "mutated": False,
+                    "close_self": False,
+                }
+            session.history.append(raw)
+            try:
+                res = session.eval_script(raw)
+                close_self = bool(session.exit_requested)
+                if close_self:
+                    session.exit_requested = False
+                return {
+                    "ok": True,
+                    "output": "" if res is None else str(res),
+                    "mutated": any(head.startswith(p) for p in _GUI_MUTATING_PREFIXES),
+                    "close_self": close_self,
+                }
+            except ShellError as exc:
+                return {"ok": False, "error": str(exc), "mutated": False, "close_self": False}
+            except Exception as exc:  # noqa: BLE001 — fail-loud RPC boundary
+                return {
+                    "ok": False,
+                    "error": f"[E_SHELL_RUNTIME] {type(exc).__name__}: {exc}",
+                    "mutated": False,
+                    "close_self": False,
+                }
+    raise ValueError(f"Unknown GUI RPC op: {op!r}")
+
+
+def _serve_gui_rpc(session: ShellSession, handle: _GuiHandle) -> None:
+    srv = handle.server_sock
+    srv.settimeout(0.2)
+    while not handle.stop_event.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        with conn:
+            conn.settimeout(15.0)
+            chunks: list[bytes] = []
+            try:
+                while True:
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    if b"\n" in data:
+                        break
+                raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
+                if not raw:
+                    continue
+                req = json.loads(raw)
+                res_data = _handle_gui_rpc(session, handle, req)
+                reply = json.dumps({"ok": True, "data": res_data}, allow_nan=True) + "\n"
+            except Exception as exc:  # noqa: BLE001 — fail-loud IPC boundary
+                reply = json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}) + "\n"
+            try:
+                conn.sendall(reply.encode("utf-8"))
+            except OSError:
+                continue
+
+
+def _launch_desktop_gui(
+    sock_path: str,
+    *,
+    mode: str = "schematic",
+    bound: str = "late",
+    show_grid: bool = False,
+    geometry: str = "1440x860",
+    title: str = "",
+) -> int:
+    """Run the standalone Open_Timing_ECO desktop workbench on this process's main thread."""
+    try:
+        import tkinter as tk
+        from tkinter import colorchooser, filedialog, messagebox, ttk
+        from tkinter import font as tkfont
+    except ImportError:
+        print(_gui_missing_tk_message(), file=sys.stderr, flush=True)
+        return 2
+
+    if (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    ):
+        print("No graphical display found (DISPLAY and WAYLAND_DISPLAY unset).",
+              file=sys.stderr, flush=True)
+        return 3
+
+    rpc = _GuiRpcClient(sock_path)
+    cmd_docs = rpc.commands()
+    local_history: list[str] = []
+
+    t = EDA_THEME
+    root = tk.Tk()
+    win_title = title or f"Open_Timing_ECO {__version__} — Signoff STA & Auto-ECO Workbench"
+    root.title(win_title)
+    root.geometry(geometry)
+    root.minsize(980, 620)
+    root.configure(bg=t["chrome_bg"])
+
+    # Pick crisp workstation fonts
+    families = set(tkfont.families(root))
+    ui_fam = next(
+        (f for f in ("Liberation Sans", "DejaVu Sans", "Segoe UI", "Helvetica") if f in families),
+        "Helvetica",
+    )
+    mono_fam = next(
+        (
+            f
+            for f in ("Liberation Mono", "DejaVu Sans Mono", "Consolas", "Courier")
+            if f in families
+        ),
+        "Courier",
+    )
+    f_ui = (ui_fam, 9)
+    f_ui_b = (ui_fam, 9, "bold")
+    f_ui_sm = (ui_fam, 8)
+    f_mono = (mono_fam, 9)
+    f_mono_b = (mono_fam, 9, "bold")
+    f_mono_sm = (mono_fam, 8)
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=t["chrome_bg"], foreground=t["text"], font=f_ui)
+    style.configure("TFrame", background=t["chrome_bg"])
+    style.configure("Panel.TFrame", background=t["panel_bg"])
+    style.configure("TLabel", background=t["chrome_bg"], foreground=t["text"], font=f_ui)
+    style.configure("Muted.TLabel", background=t["chrome_bg"], foreground=t["text_muted"],
+                    font=f_ui_sm)
+    style.configure("Panel.TLabel", background=t["panel_bg"], foreground=t["text"], font=f_ui)
+    style.configure("Header.TLabel", background=t["header_bg"], foreground=t["text"],
+                    font=f_ui_b, padding=(4, 2))
+    style.configure("TButton", background=t["chrome_bg"], foreground=t["text"],
+                    bordercolor=t["border"], lightcolor=t["panel_bg"], darkcolor=t["border"],
+                    padding=(6, 2), relief="raised", font=f_ui_sm)
+    style.map("TButton",
+              background=[("active", t["green_soft"]), ("pressed", t["green_pale"])],
+              bordercolor=[("active", t["green"])])
+    style.configure("Accent.TButton", background=t["green"], foreground="#FFFFFF",
+                    bordercolor=t["green_dark"], padding=(7, 2), font=f_ui_sm)
+    style.map("Accent.TButton",
+              background=[("active", t["green_dark"]), ("pressed", t["green_dark"])])
+    style.configure("TCheckbutton", background=t["chrome_bg"], foreground=t["text"], font=f_ui_sm)
+    style.configure("Panel.TCheckbutton", background=t["panel_bg"], foreground=t["text"],
+                    font=f_ui_sm)
+    style.configure("TRadiobutton", background=t["chrome_bg"], foreground=t["text"], font=f_ui_sm)
+    style.configure("TEntry", fieldbackground=t["panel_bg"], foreground=t["text"],
+                    bordercolor=t["border"], padding=(3, 1), font=f_mono_sm)
+    style.configure("TCombobox", fieldbackground=t["panel_bg"], foreground=t["text"],
+                    bordercolor=t["border"], padding=(3, 1), font=f_ui_sm)
+    style.configure("TNotebook", background=t["header_bg"], bordercolor=t["border"],
+                    tabmargins=(1, 1, 0, 0))
+    style.configure("TNotebook.Tab", background=t["header_bg"], foreground=t["text"],
+                    bordercolor=t["border"], padding=(6, 3), font=f_ui_sm)
+    style.map("TNotebook.Tab",
+              background=[("selected", t["panel_bg"]), ("active", t["green_pale"])],
+              foreground=[("selected", t["green_dark"])])
+    style.configure("Treeview", background=t["panel_bg"], fieldbackground=t["panel_bg"],
+                    foreground=t["text"], bordercolor=t["border"], rowheight=19, font=f_mono_sm)
+    style.configure("Treeview.Heading", background=t["header_bg"], foreground=t["text"],
+                    bordercolor=t["border"], padding=(4, 2), font=f_ui_sm, relief="raised")
+    style.map("Treeview",
+              background=[("selected", t["green_soft"])],
+              foreground=[("selected", t["text"])])
+    style.configure("TPanedwindow", background=t["header_bg"])
+    style.configure("TScrollbar", background=t["header_bg"], troughcolor=t["chrome_bg"],
+                    bordercolor=t["border"], arrowsize=12)
+
+    icons = _build_eda_icons(tk)
+
+    # Mutable workbench state
+    state: dict[str, Any] = {
+        "mode": mode if mode in ("schematic", "layout", "histogram") else "schematic",
+        "bound": bound if bound in ("late", "early") else "late",
+        "tool": "select",
+        "path_idx": 0,
+        "paths": [],
+        "selected": None,  # (kind, id, label)
+        "layers": {lid: tk.BooleanVar(value=(show_grid if lid == "grid" else default))
+                   for lid, _label, _color, default in EDA_LAYER_SPECS},
+        "layer_colors": {lid: color for lid, _label, color, _default in EDA_LAYER_SPECS},
+        "mask_layer_vars": {},
+        "mask_layer_colors": {},
+        "mask_sig": (),
+        "layout_cache": None,
+        "did_initial_fit": False,
+        "active_popups": [],
+        "show_nets": tk.BooleanVar(value=True),
+    }
+    state["show_labels"] = state["layers"]["labels"]
+    state["show_delays"] = state["layers"]["delays"]
+    state.update({
+        "scale": 1.0,
+        "off_x": 0.0,
+        "off_y": 0.0,
+        "y_up": False,
+        "pan_last": None,
+        "zoom_box_start": None,
+        "hit_boxes": [],  # (x0, y0, x1, y1, kind, oid, label, node_ref)
+        "pin_hits": [],   # dicts with screen (x, y) + real DB pin metadata
+        "net_hits": [],   # dicts with screen polyline pts + net metadata
+        "hover": None,    # ("pin"|"net"|"inst"|"port", item)
+        "ruler_p1": None, # (wx, wy, pin_info|None)
+        "ruler_p2": None, # (wx, wy, pin_info|None)
+        "ruler_pinned": False,
+        "extra_nodes": {},    # key -> laid-out node dict (from pin double-click/menu)
+        "extra_edges": [],    # list of real pin-to-pin expanded edges
+        "extra_overflow": [], # list of {pin_id, net_short, extra_count}
+        "hist_idx": 0,
+        "scene_bounds": (0.0, 0.0, 800.0, 420.0),
+    })
+
+    mode_var = tk.StringVar(value=state["mode"])
+    bound_var = tk.StringVar(value=state["bound"])
+    path_num_var = tk.StringVar(value="1")
+    drc_filter_var = tk.StringVar(value="All")
+    obj_kind_var = tk.StringVar(value="inst")
+    obj_filter_var = tk.StringVar(value="")
+    layer_filter_var = tk.StringVar(value="")
+    man_filter_var = tk.StringVar(value="")
+    cmd_var = tk.StringVar(value="")
+
+    # Status bar StringVars
+    st_hint_var = tk.StringVar(
+        value="Click object to inspect | Drag (Pan/Middle) to pan | Wheel to zoom | Tab completes"
+    )
+    st_grid_var = tk.StringVar(value="Grid: ON" if show_grid else "Grid: OFF")
+    st_xy_var = tk.StringVar(value="XY 0.00, 0.00")
+    st_top_var = tk.StringVar(value="Top: (none)")
+    st_zoom_var = tk.StringVar(value="Zoom: 100%")
+    st_sel_var = tk.StringVar(value="Sel: None")
+
+    # ------------------------------------------------------------------
+    # Console helper & shell execution
+    # ------------------------------------------------------------------
+    def console_write(text: str, tag: str = "out") -> None:
+        if not text:
+            return
+        console_txt.configure(state="normal")
+        console_txt.insert("end", text if text.endswith("\n") else text + "\n", tag)
+        console_txt.see("end")
+        console_txt.configure(state="disabled")
+
+    def exec_cmd(raw: str, *, echo: bool = True) -> None:
+        stmt = raw.strip()
+        if not stmt:
+            return
+        if echo:
+            console_write(f"{PROMPT}{stmt}", "prompt")
+        local_history.append(stmt)
+        state["hist_idx"] = len(local_history)
+        try:
+            resp = rpc.exec_cmd(stmt)
+            if resp.get("ok"):
+                out_txt = resp.get("output", "")
+                if out_txt == "__OTE_CLEAR__":
+                    console_txt.configure(state="normal")
+                    console_txt.delete("1.0", "end")
+                    console_txt.configure(state="disabled")
+                elif out_txt:
+                    console_write(str(out_txt), "out")
+                if resp.get("close_self"):
+                    _close_gui()
+                    return
+                if resp.get("mutated"):
+                    refresh_all(refit=True)
+            else:
+                err_txt = str(resp.get("error", "Command failed"))
+                console_write(err_txt, "err")
+                st_hint_var.set(err_txt[:140])
+        except Exception as exc:  # noqa: BLE001 — fail-loud desktop boundary
+            msg = f"[E_GUI_IPC] {type(exc).__name__}: {exc}"
+            console_write(msg, "err")
+            st_hint_var.set(msg[:140])
+
+    # ------------------------------------------------------------------
+    # File dialogs wired to real clean-room parsers
+    # ------------------------------------------------------------------
+    def dlg_load_lib() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load Liberty (.lib)",
+            filetypes=[("Liberty files", "*.lib *.LIB"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_lib {p}")
+
+    def dlg_load_netlist() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load Gate-Level Verilog (.v)",
+            filetypes=[("Verilog files", "*.v *.vg *.sv"), ("All files", "*.*")],
+        )
+        if not p:
+            return
+        top_win = tk.Toplevel(root)
+        top_win.title("Top Module")
+        top_win.configure(bg=t["chrome_bg"])
+        top_win.transient(root)
+        top_win.grab_set()
+        ttk.Label(top_win, text="Top module name:").pack(padx=10, pady=(10, 4), anchor="w")
+        guess = Path(p).stem
+        ent_var = tk.StringVar(value=guess)
+        ent = ttk.Entry(top_win, textvariable=ent_var, width=28)
+        ent.pack(padx=10, pady=4)
+        ent.focus_set()
+
+        def _ok(_evt: Any = None) -> None:
+            mod = ent_var.get().strip()
+            top_win.destroy()
+            if mod:
+                exec_cmd(f"load_netlist -top {mod} {p}")
+
+        ent.bind("<Return>", _ok)
+        btn_row = ttk.Frame(top_win)
+        btn_row.pack(padx=10, pady=8, fill="x")
+        ttk.Button(btn_row, text="Load", style="Accent.TButton", command=_ok).pack(
+            side="right", padx=(4, 0)
+        )
+        ttk.Button(btn_row, text="Cancel", command=top_win.destroy).pack(side="right")
+
+    def dlg_load_sdc() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load Timing Constraints (.sdc)",
+            filetypes=[("SDC files", "*.sdc *.SDC"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_rules {p}")
+
+    def dlg_load_spef() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load Parasitics (.spef)",
+            filetypes=[("SPEF files", "*.spef *.SPEF"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_rc {p}")
+
+    def dlg_load_lef() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load LEF Geometry (.lef)",
+            filetypes=[("LEF files", "*.lef *.LEF"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_tech_geom {p}")
+            state["layout_cache"] = None
+            mode_var.set("layout")
+            state["mode"] = "layout"
+            fit_view()
+
+    def dlg_load_def() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load DEF Floorplan (.def)",
+            filetypes=[("DEF files", "*.def *.DEF"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_floorplan {p}")
+            state["layout_cache"] = None
+            mode_var.set("layout")
+            state["mode"] = "layout"
+            fit_view()
+
+    def _dlg_load_gds() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load GDSII Layout (.gds)",
+            filetypes=[("GDSII files", "*.gds *.gds2 *.gdsii"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_gds {p}")
+            state["layout_cache"] = None
+            mode_var.set("layout")
+            state["mode"] = "layout"
+            fit_view()
+
+    def dlg_load_snap() -> None:
+        p = filedialog.askopenfilename(
+            parent=root, title="Load OpenECO Snapshot (.oedb)",
+            filetypes=[("OpenECO DB", "*.oedb"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"load_snap {p}")
+
+    def dlg_save_snap() -> None:
+        p = filedialog.asksaveasfilename(
+            parent=root, title="Save OpenECO Snapshot (.oedb)",
+            defaultextension=".oedb",
+            filetypes=[("OpenECO DB", "*.oedb"), ("All files", "*.*")],
+        )
+        if p:
+            exec_cmd(f"save_snap -path {p}")
+
+    # ------------------------------------------------------------------
+    # Pure In-Window Menu Engine (zero X11 override-redirect WSLg leaks!)
+    # ------------------------------------------------------------------
+    def _close_popups() -> None:
+        for pw in list(state["active_popups"]):
+            try:
+                pw.destroy()
+            except tk.TclError:
+                continue
+        state["active_popups"].clear()
+
+    def _open_inwindow_menu(
+        items: list[tuple[Any, ...]], rx: int, ry: int, *, level: int = 0
+    ) -> None:
+        # Close deeper or equal-level menus first.
+        while len(state["active_popups"]) > level:
+            old_w = state["active_popups"].pop()
+            try:
+                old_w.destroy()
+            except tk.TclError:
+                continue
+
+        popup = tk.Frame(
+            root, bg=t["panel_bg"], bd=1, relief="solid",
+            highlightbackground=t["green"], highlightthickness=1,
+        )
+        root.update_idletasks()
+        for entry in items:
+            kind = entry[0]
+            if kind == "sep":
+                tk.Frame(popup, bg=t["border_soft"], height=1).pack(fill="x", padx=4, pady=2)
+                continue
+            if kind == "cmd":
+                _k, lbl, fn, enabled = entry
+                row = tk.Label(
+                    popup, text=lbl, bg=t["panel_bg"],
+                    fg=t["text"] if enabled else t["border"],
+                    font=f_ui_sm, anchor="w", padx=10, pady=3,
+                    cursor="hand2" if enabled else "arrow",
+                )
+                row.pack(fill="x")
+                if enabled:
+                    row.bind("<Enter>", lambda _e, r=row: (
+                        r.configure(bg=t["green_soft"]),
+                        _close_submenus(level + 1),
+                    ))
+                    row.bind("<Leave>", lambda _e, r=row: r.configure(bg=t["panel_bg"]))
+                    row.bind("<Button-1>", lambda _e, f=fn: (_close_popups(), f()))
+                continue
+            if kind == "check":
+                _k, lbl, bvar, fn = entry
+                mark = "[x] " if bvar.get() else "[ ] "
+                row = tk.Label(
+                    popup, text=mark + lbl, bg=t["panel_bg"], fg=t["text"],
+                    font=f_ui_sm, anchor="w", padx=10, pady=3, cursor="hand2",
+                )
+                row.pack(fill="x")
+                row.bind("<Enter>", lambda _e, r=row: r.configure(bg=t["green_soft"]))
+                row.bind("<Leave>", lambda _e, r=row: r.configure(bg=t["panel_bg"]))
+                row.bind("<Button-1>", lambda _e, bv=bvar, f=fn: (
+                    _close_popups(), bv.set(not bv.get()), f()
+                ))
+                continue
+            if kind == "sub":
+                _k, lbl, sub_items = entry
+                row = tk.Label(
+                    popup, text=f"{lbl}   >", bg=t["panel_bg"], fg=t["text"],
+                    font=f_ui_sm, anchor="w", padx=10, pady=3, cursor="hand2",
+                )
+                row.pack(fill="x")
+
+                def _open_sub(_e: Any = None, r: Any = row, si: Any = sub_items) -> None:
+                    r.configure(bg=t["green_soft"])
+                    sx = popup.winfo_x() + popup.winfo_width() - 2
+                    sy = popup.winfo_y() + r.winfo_y()
+                    _open_inwindow_menu(si, sx, sy, level=level + 1)
+
+                row.bind("<Enter>", _open_sub)
+                row.bind("<Leave>", lambda _e, r=row: r.configure(bg=t["panel_bg"]))
+
+        popup.update_idletasks()
+        pw = max(140, popup.winfo_reqwidth())
+        ph = max(24, popup.winfo_reqheight())
+        rw = max(200, root.winfo_width())
+        rh = max(200, root.winfo_height())
+        px = max(2, min(rx, rw - pw - 4))
+        py = max(2, min(ry, rh - ph - 4))
+        popup.place(x=px, y=py)
+        popup.lift()
+        state["active_popups"].append(popup)
+
+    def _close_submenus(from_level: int) -> None:
+        while len(state["active_popups"]) > from_level:
+            old_w = state["active_popups"].pop()
+            try:
+                old_w.destroy()
+            except tk.TclError:
+                continue
+
+    menubar_frame = tk.Frame(root, bg=t["chrome_bg"], bd=1, relief="flat")
+    menubar_frame.pack(side="top", fill="x")
+
+    def _add_menu_btn(label: str, items_fn: Callable[[], list[tuple[Any, ...]]]) -> None:
+        btn = tk.Label(
+            menubar_frame, text=label, bg=t["chrome_bg"], fg=t["text"],
+            font=f_ui_sm, padx=8, pady=2, cursor="hand2",
+        )
+        btn.pack(side="left", padx=1)
+
+        def _toggle(_e: Any = None) -> None:
+            _close_popups()
+            bx = btn.winfo_rootx() - root.winfo_rootx()
+            by = btn.winfo_rooty() - root.winfo_rooty() + btn.winfo_height()
+            _open_inwindow_menu(items_fn(), bx, by, level=0)
+
+        btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg=t["green_soft"]))
+        btn.bind("<Leave>", lambda _e, b=btn: b.configure(bg=t["chrome_bg"]))
+        btn.bind("<Button-1>", _toggle)
+
+    _add_menu_btn("File", lambda: [
+        ("cmd", "Load Liberty (.lib)...", dlg_load_lib, True),
+        ("cmd", "Load Netlist (.v)...", dlg_load_netlist, True),
+        ("cmd", "Load Constraints (.sdc)...", dlg_load_sdc, True),
+        ("cmd", "Load Parasitics (.spef)...", dlg_load_spef, True),
+        ("sep",),
+        ("cmd", "Load LEF (.lef)...", dlg_load_lef, True),
+        ("cmd", "Load DEF (.def)...", dlg_load_def, True),
+        ("cmd", "Load GDSII (.gds)...", _dlg_load_gds, True),
+        ("sep",),
+        ("cmd", "Open Snapshot (.oedb)...", dlg_load_snap, True),
+        ("cmd", "Save Snapshot (.oedb)...", dlg_save_snap, True),
+        ("sep",),
+        ("cmd", "Exit GUI", _close_gui, True),
+    ])
+    _add_menu_btn("Design", lambda: [
+        ("cmd", "Bind Design", lambda: exec_cmd("bind_design"), True),
+        ("cmd", "Show Summary", lambda: exec_cmd("show_summary"), True),
+        ("cmd", "Topology SHA-256", lambda: exec_cmd("show_topo_hash"), True),
+        ("cmd", "Audit Timing Graph", lambda: exec_cmd("audit_graph"), True),
+    ])
+    _add_menu_btn("Timing", lambda: [
+        ("cmd", "Run Timing Analysis", lambda: exec_cmd("eval_timing"), True),
+        ("cmd", "Run DRC Check", lambda: exec_cmd("eval_drc"), True),
+        ("sep",),
+        ("cmd", "Show Late Paths", lambda: _switch_bound("late"), True),
+        ("cmd", "Show Early Paths", lambda: _switch_bound("early"), True),
+    ])
+    _add_menu_btn("View", lambda: [
+        ("cmd", "Path Schematic   (1)", lambda: _switch_mode("schematic"), True),
+        ("cmd", "Physical Layout  (2)", lambda: _switch_mode("layout"), True),
+        ("cmd", "Slack Histogram  (3)", lambda: _switch_mode("histogram"), True),
+        ("sep",),
+        ("cmd", "Zoom In          (+)", lambda: zoom_by(1.25), True),
+        ("cmd", "Zoom Out         (-)", lambda: zoom_by(0.8), True),
+        ("cmd", "Fit All          (F)", fit_view, True),
+        ("cmd", "Toggle Grid      (G)", _toggle_grid, True),
+        ("cmd", "Refresh         (F5)", lambda: refresh_all(refit=False), True),
+    ])
+    _add_menu_btn("Help", lambda: [
+        ("cmd", "Command Manuals", lambda: bottom_nb.select(tab_manual), True),
+        ("cmd", "Keyboard Shortcuts", lambda: messagebox.showinfo(
+            "Open_Timing_ECO GUI Shortcuts",
+            "F          Fit entire view\n"
+            "Ctrl+U     Physical (um) & Timing (ns/ps) Ruler\n"
+            "S / H / Z  Select / Pan / Box-Zoom tool\n"
+            "G          Toggle CAD grid\n"
+            "L / D / N  Toggle Labels / Delays / Net Names\n"
+            "+ / -      Zoom in / out\n"
+            "[ / ]      Previous / Next timing path\n"
+            "1 / 2 / 3  Schematic / Layout / Histogram\n"
+            "Ctrl+L     Focus Console prompt\n"
+            "F5         Refresh from live ote_shell DB\n"
+            "Esc        Cancel ruler / Clear selection",
+            parent=root,
+        ), True),
+        ("cmd", "About Open_Timing_ECO", lambda: messagebox.showinfo(
+            "About Open_Timing_ECO",
+            f"Open_Timing_ECO {__version__}\n"
+            f"Architecture: {__architecture_id__} {__architecture_version__}\n"
+            f"Commands: {len(cmd_docs)}\n"
+            "Standalone clean-room signoff STA & Auto-ECO engine.",
+            parent=root,
+        ), True),
+    ])
+
+    root.bind("<FocusOut>", lambda _e: _close_popups())
+    root.bind("<Unmap>", lambda _e: _close_popups())
+
+    # ------------------------------------------------------------------
+    # Row 1: Primary Icon Toolbar (compact 24x24 flat bordered EDA buttons)
+    # ------------------------------------------------------------------
+    toolbar = tk.Frame(root, bg=t["chrome_bg"], bd=1, relief="raised")
+    toolbar.pack(side="top", fill="x")
+
+    def _tb_sep(parent: Any, orient: str = "v") -> None:
+        if orient == "v":
+            tk.Frame(parent, bg=t["border"], width=1, height=20).pack(
+                side="left", padx=4, pady=2
+            )
+        else:
+            tk.Frame(parent, bg=t["border"], height=1, width=20).pack(
+                side="top", padx=2, pady=3
+            )
+
+    def _tb_btn(parent: Any, icon_key: str, cmd: Callable[[], None],
+                tip: str, side: str = "left") -> tk.Button:
+        b = tk.Button(
+            parent, image=icons[icon_key], command=cmd,
+            bg=t["chrome_bg"], activebackground=t["green_soft"],
+            relief="flat", bd=1, width=22, height=22,
+            highlightthickness=0, cursor="hand2",
+        )
+        b.pack(side=side, padx=1, pady=1)
+        b.bind("<Enter>", lambda _e, msg=tip: st_hint_var.set(msg))
+        return b
+
+    top_badge = tk.Label(
+        toolbar, textvariable=st_top_var, bg=t["panel_bg"], fg=t["green_dark"],
+        font=f_mono_sm, relief="sunken", bd=1, padx=6, width=20, anchor="w",
+    )
+    top_badge.pack(side="left", padx=(4, 4), pady=2)
+    _tb_sep(toolbar)
+    _tb_btn(toolbar, "open_lib", dlg_load_lib, "Load Liberty (.lib)")
+    _tb_btn(toolbar, "open_netlist", dlg_load_netlist, "Load Verilog netlist (.v)")
+    _tb_btn(toolbar, "open_sdc", dlg_load_sdc, "Load SDC constraints (.sdc)")
+    _tb_btn(toolbar, "bind", lambda: exec_cmd("bind_design"), "Bind netlist to Liberty")
+    _tb_btn(toolbar, "save", dlg_save_snap, "Save .oedb checkpoint")
+    _tb_sep(toolbar)
+    _tb_btn(toolbar, "sta", lambda: exec_cmd("eval_timing"), "Run timing analysis (eval_timing)")
+    _tb_btn(toolbar, "drc", lambda: exec_cmd("eval_drc"), "Run DRC checks (eval_drc)")
+    _tb_sep(toolbar)
+    _tb_btn(toolbar, "zoom_in", lambda: zoom_by(1.25), "Zoom in (+)")
+    _tb_btn(toolbar, "zoom_out", lambda: zoom_by(0.8), "Zoom out (-)")
+    _tb_btn(toolbar, "fit", lambda: fit_view(), "Fit canvas view (F)")
+    _tb_btn(toolbar, "grid", lambda: _toggle_grid(), "Toggle CAD grid (G)")
+    _tb_sep(toolbar)
+    _tb_btn(toolbar, "schematic", lambda: _switch_mode("schematic"), "Path Schematic view")
+    _tb_btn(toolbar, "layout", lambda: _switch_mode("layout"), "Physical Layout view")
+    _tb_btn(toolbar, "hist", lambda: _switch_mode("histogram"), "Endpoint Slack Histogram")
+    _tb_sep(toolbar)
+    _tb_btn(toolbar, "clear", lambda: _clear_selection(), "Clear selection (Esc)")
+    _tb_btn(toolbar, "refresh", lambda: refresh_all(refit=False), "Refresh workbench (F5)")
+
+    # ------------------------------------------------------------------
+    # Row 2: Context Option Strip (matches fc_shell option bar)
+    # ------------------------------------------------------------------
+    opt_bar = tk.Frame(root, bg=t["chrome_bg"], bd=1, relief="groove")
+    opt_bar.pack(side="top", fill="x")
+
+    tk.Label(opt_bar, text="View:", bg=t["chrome_bg"], fg=t["text_muted"],
+             font=f_ui_sm).pack(side="left", padx=(6, 2), pady=2)
+    for label, val in (
+        ("Schematic", "schematic"),
+        ("Layout", "layout"),
+        ("Histogram", "histogram"),
+    ):
+        ttk.Radiobutton(
+            opt_bar, text=label, value=val, variable=mode_var,
+            command=lambda v=val: _switch_mode(v),
+        ).pack(side="left", padx=3)
+
+    _tb_sep(opt_bar)
+    tk.Label(opt_bar, text="Bound:", bg=t["chrome_bg"], fg=t["text_muted"],
+             font=f_ui_sm).pack(side="left", padx=(4, 2))
+    ttk.Radiobutton(
+        opt_bar, text="Late (Setup)", value="late", variable=bound_var,
+        command=lambda: _switch_bound("late"),
+    ).pack(side="left", padx=2)
+    ttk.Radiobutton(
+        opt_bar, text="Early (Hold)", value="early", variable=bound_var,
+        command=lambda: _switch_bound("early"),
+    ).pack(side="left", padx=2)
+
+    _tb_sep(opt_bar)
+    tk.Label(opt_bar, text="Path #:", bg=t["chrome_bg"], fg=t["text_muted"],
+             font=f_ui_sm).pack(side="left", padx=(4, 2))
+    path_spin = tk.Spinbox(
+        opt_bar, from_=1, to=25, width=3, textvariable=path_num_var,
+        bg=t["panel_bg"], fg=t["text"], bd=1, relief="solid", font=f_mono_sm,
+        command=lambda: _select_path_num(),
+    )
+    path_spin.pack(side="left", padx=2)
+    path_spin.bind("<Return>", lambda _e: _select_path_num())
+
+    _tb_sep(opt_bar)
+    ttk.Checkbutton(
+        opt_bar, text="Grid", variable=state["layers"]["grid"],
+        command=lambda: _sync_grid_label(),
+    ).pack(side="left", padx=3)
+    ttk.Checkbutton(
+        opt_bar, text="Labels", variable=state["show_labels"],
+        command=lambda: redraw(),
+    ).pack(side="left", padx=3)
+    ttk.Checkbutton(
+        opt_bar, text="Delays", variable=state["show_delays"],
+        command=lambda: redraw(),
+    ).pack(side="left", padx=3)
+    ttk.Checkbutton(
+        opt_bar, text="Nets", variable=state["show_nets"],
+        command=lambda: redraw(),
+    ).pack(side="left", padx=3)
+    ttk.Button(opt_bar, text="Ruler (Ctrl+U)", command=lambda: _toggle_ruler()).pack(
+        side="right", padx=3, pady=1
+    )
+    ttk.Button(opt_bar, text="Clear Sel", command=lambda: _clear_selection()).pack(
+        side="right", padx=6, pady=1
+    )
+
+    # ------------------------------------------------------------------
+    # Bottom Status Bar (classic sunken EDA readouts)
+    # ------------------------------------------------------------------
+    status_bar = tk.Frame(root, bg=t["status_bg"], bd=1, relief="raised")
+    status_bar.pack(side="bottom", fill="x")
+
+    tk.Label(status_bar, textvariable=st_hint_var, bg=t["status_bg"],
+             fg=t["text"], font=f_ui_sm, anchor="w").pack(side="left", padx=6, pady=1, fill="x",
+                                                          expand=True)
+    for var, width in (
+        (st_sel_var, 26),
+        (st_zoom_var, 11),
+        (st_xy_var, 18),
+        (st_grid_var, 9),
+    ):
+        tk.Label(status_bar, textvariable=var, bg=t["panel_bg"], fg=t["text"],
+                 font=f_mono_sm, relief="sunken", bd=1, width=width, anchor="w",
+                 padx=4).pack(side="right", padx=1, pady=1)
+
+    # ------------------------------------------------------------------
+    # Body: Left Vertical Rail + Center Split + Right Inspector Dock
+    # ------------------------------------------------------------------
+    body = tk.Frame(root, bg=t["chrome_bg"])
+    body.pack(side="top", fill="both", expand=True)
+
+    left_rail = tk.Frame(body, bg=t["chrome_bg"], bd=1, relief="raised", width=28)
+    left_rail.pack(side="left", fill="y")
+
+    def _rail_btn(icon_key: str, cmd: Callable[[], None], tip: str) -> tk.Button:
+        b = tk.Button(
+            left_rail, image=icons[icon_key], command=cmd,
+            bg=t["chrome_bg"], activebackground=t["green_soft"],
+            relief="flat", bd=1, width=22, height=22, highlightthickness=0,
+        )
+        b.pack(side="top", padx=1, pady=1)
+        b.bind("<Enter>", lambda _e, msg=tip: st_hint_var.set(msg))
+        return b
+
+    def _set_tool(tool: str) -> None:
+        state["tool"] = tool
+        cur_map = {
+            "select": "left_ptr",
+            "pan": "fleur",
+            "zoom_box": "plus",
+            "ruler": "crosshair",
+        }
+        canvas.configure(cursor=cur_map.get(tool, "left_ptr"))
+        st_hint_var.set(
+            "RULER: Click P1 then P2 (snaps to pins for ns/ps timing delta; Esc exits)"
+            if tool == "ruler"
+            else f"Tool: {tool.upper()}"
+        )
+        if tool != "ruler":
+            _draw_hover_and_ruler()
+
+    _rail_btn("select", lambda: _set_tool("select"), "Select / inspect tool (S)")
+    _rail_btn("pan", lambda: _set_tool("pan"), "Pan canvas tool (H)")
+    _rail_btn("zoom_box", lambda: _set_tool("zoom_box"), "Box zoom tool (Z)")
+    _rail_btn("ruler", lambda: _toggle_ruler(), "Physical & timing ruler (Ctrl+U)")
+    _tb_sep(left_rail, orient="h")
+    _rail_btn("zoom_in", lambda: zoom_by(1.25), "Zoom in (+)")
+    _rail_btn("zoom_out", lambda: zoom_by(0.8), "Zoom out (-)")
+    _rail_btn("fit", lambda: fit_view(), "Fit view (F)")
+    _rail_btn("grid", lambda: _toggle_grid(), "Toggle grid (G)")
+    _tb_sep(left_rail, orient="h")
+    _rail_btn("schematic", lambda: _switch_mode("schematic"), "Schematic path mode")
+    _rail_btn("layout", lambda: _switch_mode("layout"), "Physical layout mode")
+    _rail_btn("hist", lambda: _switch_mode("histogram"), "Slack histogram mode")
+    _tb_sep(left_rail, orient="h")
+    _rail_btn("fanin", lambda: _trace_selected("in"), "Trace fanin cone of selected pin")
+    _rail_btn("fanout", lambda: _trace_selected("out"), "Trace fanout cone of selected pin")
+    _rail_btn("sta", lambda: exec_cmd("eval_timing"), "Run timing analysis")
+    _rail_btn("clear", lambda: _clear_selection(), "Clear highlight / selection")
+
+    # Main horizontal PanedWindow (Center | Right Inspector)
+    h_pane = tk.PanedWindow(
+        body, orient="horizontal", bg=t["header_bg"], sashwidth=4, sashrelief="flat"
+    )
+    h_pane.pack(side="left", fill="both", expand=True)
+
+    # Center vertical PanedWindow (Black CAD Canvas | Bottom Dock)
+    v_pane = tk.PanedWindow(
+        h_pane, orient="vertical", bg=t["header_bg"], sashwidth=4, sashrelief="flat"
+    )
+    h_pane.add(v_pane, minsize=560)
+
+    # Pure Black CAD Viewport Frame
+    canvas_frame = tk.Frame(v_pane, bg=t["border"], bd=1, relief="sunken")
+    canvas = tk.Canvas(
+        canvas_frame, bg=t["canvas_bg"], highlightthickness=0, cursor="left_ptr"
+    )
+    canvas.pack(fill="both", expand=True)
+    v_pane.add(canvas_frame, minsize=290, stretch="always")
+
+    # Bottom Tabbed Dock (fc_shell Console / Script Editor / Paths / DRC / Manual)
+    bottom_nb = ttk.Notebook(v_pane)
+    v_pane.add(bottom_nb, minsize=175, height=230)
+
+    # --- Tab 1: Console ---
+    tab_console = ttk.Frame(bottom_nb, style="Panel.TFrame")
+    bottom_nb.add(tab_console, text="Console")
+
+    # Pack input bar FIRST so resizing the window down NEVER hides open_timing_eco_shell>!
+    c_bar = tk.Frame(tab_console, bg=t["header_bg"], bd=1, relief="sunken")
+    c_bar.pack(side="bottom", fill="x")
+    tk.Label(c_bar, text=PROMPT, bg=t["header_bg"], fg=t["green_dark"],
+             font=f_mono_b).pack(side="left", padx=(4, 2))
+    cmd_entry = tk.Entry(
+        c_bar, textvariable=cmd_var, bg=t["panel_bg"], fg=t["text"],
+        insertbackground=t["green"], relief="flat", font=f_mono,
+    )
+    cmd_entry.pack(side="left", fill="x", expand=True, padx=2, pady=2)
+
+    c_top = tk.Frame(tab_console, bg=t["panel_bg"])
+    c_top.pack(side="top", fill="both", expand=True)
+    console_txt = tk.Text(
+        c_top, bg=t["panel_bg"], fg=t["text"], font=f_mono_sm,
+        wrap="word", bd=0, padx=6, pady=4, state="disabled",
+        insertbackground=t["green"], selectbackground=t["green_soft"],
+    )
+    c_scr = ttk.Scrollbar(c_top, orient="vertical", command=console_txt.yview)
+    console_txt.configure(yscrollcommand=c_scr.set)
+    console_txt.pack(side="left", fill="both", expand=True)
+    c_scr.pack(side="right", fill="y")
+    console_txt.tag_configure("prompt", foreground=t["green"], font=(mono_fam, 8, "bold"))
+    console_txt.tag_configure("out", foreground=t["text"])
+    console_txt.tag_configure("err", foreground="#FFFFFF", background=t["green_dark"],
+                              font=(mono_fam, 8, "bold"))
+    console_txt.tag_configure("meta", foreground=t["text_muted"])
+
+    def _on_console_enter(_evt: Any = None) -> str:
+        raw = cmd_var.get()
+        cmd_var.set("")
+        exec_cmd(raw)
+        return "break"
+
+    def _on_console_tab(_evt: Any = None) -> str:
+        line = cmd_var.get()
+        pos = cmd_entry.index("insert")
+        before = line[:pos]
+        tok_start = max(
+            before.rfind(" "), before.rfind("\t"), before.rfind(";"), before.rfind("[")
+        ) + 1
+        token = before[tok_start:]
+        matches, pref = rpc.complete(before, token)
+        if len(matches) == 1:
+            completed = matches[0]
+            cmd_var.set(before[:tok_start] + completed + line[pos:])
+            cmd_entry.icursor(tok_start + len(completed))
+        elif len(matches) > 1:
+            if len(pref) > len(token):
+                cmd_var.set(before[:tok_start] + pref + line[pos:])
+                cmd_entry.icursor(tok_start + len(pref))
+            console_write("  ".join(matches[:40]), "meta")
+        return "break"
+
+    def _on_console_hist(delta: int) -> str:
+        if not local_history:
+            return "break"
+        idx = max(0, min(len(local_history), state["hist_idx"] + delta))
+        state["hist_idx"] = idx
+        cmd_var.set("" if idx >= len(local_history) else local_history[idx])
+        cmd_entry.icursor("end")
+        return "break"
+
+    cmd_entry.bind("<Return>", _on_console_enter)
+    cmd_entry.bind("<Tab>", _on_console_tab)
+    cmd_entry.bind("<Up>", lambda _e: _on_console_hist(-1))
+    cmd_entry.bind("<Down>", lambda _e: _on_console_hist(1))
+
+    # --- Tab 2: Timing Paths + Stage Breakdown ---
+    tab_paths = ttk.Frame(bottom_nb, style="Panel.TFrame")
+    bottom_nb.add(tab_paths, text="Timing Paths")
+    p_split = tk.PanedWindow(
+        tab_paths, orient="horizontal", bg=t["header_bg"], sashwidth=4
+    )
+    p_split.pack(fill="both", expand=True)
+
+    p_left = ttk.Frame(p_split, style="Panel.TFrame")
+    paths_tv = ttk.Treeview(
+        p_left, columns=("idx", "slack", "stages", "start", "end"),
+        show="headings", selectmode="browse",
+    )
+    for col, hdr, w, anc in (
+        ("idx", "#", 34, "center"),
+        ("slack", "Slack", 88, "e"),
+        ("stages", "Stg", 40, "center"),
+        ("start", "Startpoint", 210, "w"),
+        ("end", "Endpoint", 210, "w"),
+    ):
+        paths_tv.heading(col, text=hdr)
+        paths_tv.column(col, width=w, anchor=anc)
+    p_scr = ttk.Scrollbar(p_left, orient="vertical", command=paths_tv.yview)
+    paths_tv.configure(yscrollcommand=p_scr.set)
+    paths_tv.pack(side="left", fill="both", expand=True)
+    p_scr.pack(side="right", fill="y")
+    p_split.add(p_left, minsize=340)
+
+    p_right = ttk.Frame(p_split, style="Panel.TFrame")
+    stages_tv = ttk.Treeview(
+        p_right, columns=("edge", "incr", "arr", "slew", "pin"),
+        show="headings", selectmode="browse",
+    )
+    for col, hdr, w, anc in (
+        ("edge", "E", 26, "center"),
+        ("incr", "Incr", 74, "e"),
+        ("arr", "Arr", 78, "e"),
+        ("slew", "Slew", 70, "e"),
+        ("pin", "Pin", 240, "w"),
+    ):
+        stages_tv.heading(col, text=hdr)
+        stages_tv.column(col, width=w, anchor=anc)
+    st_scr = ttk.Scrollbar(p_right, orient="vertical", command=stages_tv.yview)
+    stages_tv.configure(yscrollcommand=st_scr.set)
+    stages_tv.pack(side="left", fill="both", expand=True)
+    st_scr.pack(side="right", fill="y")
+    p_split.add(p_right, minsize=260)
+
+    # --- Tab 3: DRC Violations ---
+    tab_drc = ttk.Frame(bottom_nb, style="Panel.TFrame")
+    bottom_nb.add(tab_drc, text="DRC Violations")
+    drc_bar = tk.Frame(tab_drc, bg=t["chrome_bg"], bd=1, relief="flat")
+    drc_bar.pack(side="top", fill="x")
+    tk.Label(drc_bar, text="Kind:", bg=t["chrome_bg"], font=f_ui_sm).pack(
+        side="left", padx=(4, 2)
+    )
+    drc_combo = ttk.Combobox(
+        drc_bar, textvariable=drc_filter_var, state="readonly", width=14,
+        values=("All", "max_cap", "max_tran", "max_fanout", "mpw", "cgate_setup", "cgate_hold"),
+    )
+    drc_combo.pack(side="left", padx=2, pady=2)
+    drc_combo.bind("<<ComboboxSelected>>", lambda _e: refresh_drc_table())
+    ttk.Button(drc_bar, text="Run eval_drc", command=lambda: exec_cmd("eval_drc")).pack(
+        side="left", padx=6
+    )
+
+    drc_wrap = ttk.Frame(tab_drc, style="Panel.TFrame")
+    drc_wrap.pack(fill="both", expand=True)
+    drc_tv = ttk.Treeview(
+        drc_wrap, columns=("status", "kind", "pin", "limit", "actual", "slack"),
+        show="headings", selectmode="browse",
+    )
+    for col, hdr, w, anc in (
+        ("status", "Stat", 48, "center"),
+        ("kind", "Check", 96, "w"),
+        ("pin", "Pin", 310, "w"),
+        ("limit", "Limit", 84, "e"),
+        ("actual", "Actual", 84, "e"),
+        ("slack", "Slack", 84, "e"),
+    ):
+        drc_tv.heading(col, text=hdr)
+        drc_tv.column(col, width=w, anchor=anc)
+    drc_scr = ttk.Scrollbar(drc_wrap, orient="vertical", command=drc_tv.yview)
+    drc_tv.configure(yscrollcommand=drc_scr.set)
+    drc_tv.pack(side="left", fill="both", expand=True)
+    drc_scr.pack(side="right", fill="y")
+
+    # --- Tab 4: Script Editor ---
+    tab_script = ttk.Frame(bottom_nb, style="Panel.TFrame")
+    bottom_nb.add(tab_script, text="Script Editor")
+    sc_bar = tk.Frame(tab_script, bg=t["chrome_bg"])
+    sc_bar.pack(side="top", fill="x")
+    script_txt = tk.Text(
+        tab_script, bg=t["panel_bg"], fg=t["text"], font=f_mono_sm,
+        bd=0, padx=6, pady=4, insertbackground=t["green"],
+        selectbackground=t["green_soft"], undo=True,
+    )
+
+    def _run_script_buf() -> None:
+        buf = script_txt.get("1.0", "end").strip()
+        if buf:
+            bottom_nb.select(tab_console)
+            exec_cmd(buf)
+
+    def _open_script() -> None:
+        p = filedialog.askopenfilename(parent=root, title="Open Script")
+        if p:
+            script_txt.delete("1.0", "end")
+            script_txt.insert("1.0", Path(p).read_text(encoding="utf-8"))
+
+    def _save_script() -> None:
+        p = filedialog.asksaveasfilename(parent=root, title="Save Script", defaultextension=".tcl")
+        if p:
+            Path(p).write_text(script_txt.get("1.0", "end"), encoding="utf-8")
+
+    ttk.Button(sc_bar, text="Run Buffer", style="Accent.TButton",
+               command=_run_script_buf).pack(side="left", padx=4, pady=2)
+    ttk.Button(sc_bar, text="Open...", command=_open_script).pack(side="left", padx=2)
+    ttk.Button(sc_bar, text="Save...", command=_save_script).pack(side="left", padx=2)
+    ttk.Button(sc_bar, text="Clear", command=lambda: script_txt.delete("1.0", "end")).pack(
+        side="left", padx=2
+    )
+    script_txt.pack(fill="both", expand=True)
+
+    # --- Tab 5: Manual (all 213 commands) ---
+    tab_manual = ttk.Frame(bottom_nb, style="Panel.TFrame")
+    bottom_nb.add(tab_manual, text="Manual")
+    man_split = tk.PanedWindow(tab_manual, orient="horizontal", bg=t["header_bg"], sashwidth=4)
+    man_split.pack(fill="both", expand=True)
+
+    man_left = ttk.Frame(man_split, style="Panel.TFrame")
+    man_ent = ttk.Entry(man_left, textvariable=man_filter_var)
+    man_ent.pack(side="top", fill="x", padx=2, pady=2)
+    man_list = tk.Listbox(
+        man_left, bg=t["panel_bg"], fg=t["text"], selectbackground=t["green_soft"],
+        selectforeground=t["text"], font=f_mono_sm, bd=1, relief="sunken",
+    )
+    man_list.pack(fill="both", expand=True)
+    man_split.add(man_left, minsize=180, width=210)
+
+    man_right = ttk.Frame(man_split, style="Panel.TFrame")
+    man_txt = tk.Text(
+        man_right, bg=t["panel_bg"], fg=t["text"], font=f_mono_sm,
+        bd=0, padx=6, pady=4, state="disabled", wrap="word",
+    )
+    m_scr = ttk.Scrollbar(man_right, orient="vertical", command=man_txt.yview)
+    man_txt.configure(yscrollcommand=m_scr.set)
+    man_txt.pack(side="left", fill="both", expand=True)
+    m_scr.pack(side="right", fill="y")
+    man_split.add(man_right, minsize=300)
+
+    def _refresh_manual_list(*_args: Any) -> None:
+        q = man_filter_var.get().strip().lower()
+        man_list.delete(0, "end")
+        for name in sorted(cmd_docs):
+            if not q or q in name.lower():
+                man_list.insert("end", name)
+
+    def _on_manual_sel(_evt: Any = None) -> None:
+        sel = man_list.curselection()
+        if not sel:
+            return
+        name = man_list.get(sel[0])
+        info = cmd_docs.get(name)
+        if info is None:
+            return
+        man_txt.configure(state="normal")
+        man_txt.delete("1.0", "end")
+        man_txt.insert("1.0", info["man"])
+        man_txt.configure(state="disabled")
+
+    man_filter_var.trace_add("write", _refresh_manual_list)
+    man_list.bind("<<ListboxSelect>>", _on_manual_sel)
+
+    # ------------------------------------------------------------------
+    # Right Inspector Dock (fc_shell View Settings / Objects / Properties / Summary)
+    # ------------------------------------------------------------------
+    right_nb = ttk.Notebook(h_pane)
+    h_pane.add(right_nb, minsize=300, width=356)
+
+    # --- View Settings Tab (fc_shell-style Objects | Layers | Settings) ---
+    tab_vs = ttk.Frame(right_nb, style="Panel.TFrame")
+    right_nb.add(tab_vs, text="View Settings")
+    vs_nb = ttk.Notebook(tab_vs)
+    vs_nb.pack(fill="both", expand=True, padx=2, pady=2)
+
+    # Sub-tab 1: Objects
+    vs_obj_tab = ttk.Frame(vs_nb, style="Panel.TFrame")
+    vs_nb.add(vs_obj_tab, text="Objects")
+    ttk.Entry(vs_obj_tab, textvariable=layer_filter_var).pack(side="top", fill="x", padx=4, pady=3)
+    vs_list_frame = tk.Frame(vs_obj_tab, bg=t["panel_bg"], bd=1, relief="sunken")
+    vs_list_frame.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+
+    def _sync_grid_label() -> None:
+        st_grid_var.set("Grid: ON" if state["layers"]["grid"].get() else "Grid: OFF")
+        redraw()
+
+    def _pick_obj_color(lid: str, sw_widget: Any) -> None:
+        cur = state["layer_colors"].get(lid, "#22C55E")
+        _rgb, hex_col = colorchooser.askcolor(color=cur, title=f"Color for {lid}", parent=root)
+        if hex_col:
+            state["layer_colors"][lid] = hex_col
+            sw_widget.configure(bg=hex_col)
+            redraw()
+
+    def _pick_mask_color(lk: str, sw_widget: Any) -> None:
+        cur = state["mask_layer_colors"].get(lk, "#22C55E")
+        _rgb, hex_col = colorchooser.askcolor(color=cur, title=f"Color for {lk}", parent=root)
+        if hex_col:
+            state["mask_layer_colors"][lk] = hex_col
+            sw_widget.configure(bg=hex_col)
+            redraw()
+
+    def _rebuild_layer_rows(*_args: Any) -> None:
+        for child in vs_list_frame.winfo_children():
+            child.destroy()
+        q = layer_filter_var.get().strip().lower()
+        counts = (state["layout_cache"] or {}).get("obj_counts", {})
+        for lid, label, default_col, _default in EDA_LAYER_SPECS:
+            if q and q not in label.lower() and q not in lid:
+                continue
+            color = state["layer_colors"].get(lid, default_col)
+            row = tk.Frame(vs_list_frame, bg=t["panel_bg"])
+            row.pack(fill="x", padx=2, pady=1)
+            cnt = counts.get(lid)
+            disp_lbl = f"{label} ({cnt})" if cnt is not None else label
+            ttk.Checkbutton(
+                row, text=disp_lbl, style="Panel.TCheckbutton",
+                variable=state["layers"][lid],
+                command=_sync_grid_label if lid == "grid" else (lambda: redraw()),
+            ).pack(side="left", fill="x", expand=True)
+            sw = tk.Frame(
+                row, bg=color, width=18, height=12, cursor="hand2",
+                highlightbackground=t["border"], highlightthickness=1,
+            )
+            sw.pack(side="right", padx=3, pady=2)
+            sw.bind("<Button-1>", lambda _e, k=lid, w=sw: _pick_obj_color(k, w))
+
+    layer_filter_var.trace_add("write", _rebuild_layer_rows)
+    _rebuild_layer_rows()
+
+    vs_btns = ttk.Frame(vs_obj_tab)
+    vs_btns.pack(side="bottom", fill="x", padx=4, pady=3)
+
+    def _set_all_layers(val: bool) -> None:
+        for var in state["layers"].values():
+            var.set(val)
+        _sync_grid_label()
+
+    def _reset_obj_colors() -> None:
+        for lid, _lbl, col, _def in EDA_LAYER_SPECS:
+            state["layer_colors"][lid] = col
+        _rebuild_layer_rows()
+        redraw()
+
+    ttk.Button(vs_btns, text="All On", command=lambda: _set_all_layers(True)).pack(
+        side="left", expand=True, fill="x", padx=(0, 2)
+    )
+    ttk.Button(vs_btns, text="All Off", command=lambda: _set_all_layers(False)).pack(
+        side="left", expand=True, fill="x", padx=2
+    )
+    ttk.Button(vs_btns, text="Reset Col", command=_reset_obj_colors).pack(
+        side="left", expand=True, fill="x", padx=(2, 0)
+    )
+
+    # Sub-tab 2: Layers (dynamic DEF / LEF / GDS mask layers with clickable color pickers!)
+    vs_lay_tab = ttk.Frame(vs_nb, style="Panel.TFrame")
+    vs_nb.add(vs_lay_tab, text="Layers")
+    vs_mask_frame = tk.Frame(vs_lay_tab, bg=t["panel_bg"], bd=1, relief="sunken")
+    vs_mask_frame.pack(fill="both", expand=True, padx=4, pady=4)
+
+    def _rebuild_mask_layers(entries: list[Any], *, force: bool = False) -> None:
+        sig = tuple((lk, cnt) for lk, _c, cnt in entries[:40])
+        if not force and sig == state["mask_sig"]:
+            return
+        state["mask_sig"] = sig
+        for child in vs_mask_frame.winfo_children():
+            child.destroy()
+        if not entries:
+            tk.Label(
+                vs_mask_frame, text="Load DEF, LEF, or GDS to list mask layers.",
+                bg=t["panel_bg"], fg=t["text_muted"], font=f_ui_sm, wraplength=260,
+            ).pack(padx=6, pady=10, anchor="w")
+            return
+        for lk, color, cnt in entries[:40]:
+            var = state["mask_layer_vars"].get(lk)
+            if var is None:
+                var = tk.BooleanVar(value=True)
+                state["mask_layer_vars"][lk] = var
+            cur_col = state["mask_layer_colors"].setdefault(lk, color)
+            row = tk.Frame(vs_mask_frame, bg=t["panel_bg"])
+            row.pack(fill="x", padx=2, pady=1)
+            lbl = f"{lk} ({cnt})" if cnt else lk
+            ttk.Checkbutton(
+                row, text=lbl, style="Panel.TCheckbutton",
+                variable=var, command=lambda: redraw(),
+            ).pack(side="left", fill="x", expand=True)
+            sw = tk.Frame(
+                row, bg=cur_col, width=18, height=12, cursor="hand2",
+                highlightbackground=t["border"], highlightthickness=1,
+            )
+            sw.pack(side="right", padx=3, pady=2)
+            sw.bind("<Button-1>", lambda _e, k=lk, w=sw: _pick_mask_color(k, w))
+
+    _rebuild_mask_layers([], force=True)
+    mask_btns = ttk.Frame(vs_lay_tab)
+    mask_btns.pack(side="bottom", fill="x", padx=4, pady=3)
+    ttk.Button(
+        mask_btns, text="All On",
+        command=lambda: ([v.set(True) for v in state["mask_layer_vars"].values()], redraw()),
+    ).pack(side="left", expand=True, fill="x", padx=(0, 2))
+    ttk.Button(
+        mask_btns, text="All Off",
+        command=lambda: ([v.set(False) for v in state["mask_layer_vars"].values()], redraw()),
+    ).pack(side="left", expand=True, fill="x", padx=2)
+    ttk.Button(
+        mask_btns, text="Reset Col",
+        command=lambda: (
+            state["mask_layer_colors"].clear(),
+            _rebuild_mask_layers(
+                (state["layout_cache"] or {}).get("layer_entries", []), force=True
+            ),
+            redraw(),
+        ),
+    ).pack(side="left", expand=True, fill="x", padx=(2, 0))
+
+    # Sub-tab 3: Settings
+    vs_set_tab = ttk.Frame(vs_nb, style="Panel.TFrame")
+    vs_nb.add(vs_set_tab, text="Settings")
+    ttk.Label(vs_set_tab, text="Display & Label Settings", style="Header.TLabel").pack(
+        fill="x", padx=2, pady=(2, 4)
+    )
+    for txt_lbl, var_obj in (
+        ("Show Background Grid  (G)", state["layers"]["grid"]),
+        ("Show Pin / Cell Labels  (L)", state["show_labels"]),
+        ("Show Timing Delays  (D)", state["show_delays"]),
+        ("Show Net Names  (N)", state["show_nets"]),
+        ("Show Critical Path", state["layers"]["crit_path"]),
+        ("Show DRC Markers", state["layers"]["drc"]),
+    ):
+        ttk.Checkbutton(
+            vs_set_tab, text=txt_lbl, style="Panel.TCheckbutton",
+            variable=var_obj, command=_sync_grid_label,
+        ).pack(anchor="w", padx=8, pady=2)
+    ttk.Button(vs_set_tab, text="Apply / Fit View", style="Accent.TButton",
+               command=lambda: fit_view()).pack(fill="x", padx=8, pady=10)
+
+    # --- Objects Tab ---
+    tab_obj = ttk.Frame(right_nb, style="Panel.TFrame")
+    right_nb.add(tab_obj, text="Objects")
+    obj_top = tk.Frame(tab_obj, bg=t["chrome_bg"])
+    obj_top.pack(side="top", fill="x", padx=2, pady=2)
+    obj_combo = ttk.Combobox(
+        obj_top, textvariable=obj_kind_var, state="readonly", width=10,
+        values=("inst", "net", "pin", "port", "cell_def", "clk"),
+    )
+    obj_combo.pack(side="left", padx=2)
+    obj_ent = ttk.Entry(obj_top, textvariable=obj_filter_var)
+    obj_ent.pack(side="left", fill="x", expand=True, padx=2)
+    obj_wrap = ttk.Frame(tab_obj, style="Panel.TFrame")
+    obj_wrap.pack(fill="both", expand=True)
+    obj_tv = ttk.Treeview(
+        obj_wrap, columns=("id", "name"), show="headings", selectmode="browse"
+    )
+    obj_tv.heading("id", text="ID")
+    obj_tv.column("id", width=52, anchor="e")
+    obj_tv.heading("name", text="Name")
+    obj_tv.column("name", width=190, anchor="w")
+    o_scr = ttk.Scrollbar(obj_wrap, orient="vertical", command=obj_tv.yview)
+    obj_tv.configure(yscrollcommand=o_scr.set)
+    obj_tv.pack(side="left", fill="both", expand=True)
+    o_scr.pack(side="right", fill="y")
+
+    # --- Properties Tab ---
+    tab_prop = ttk.Frame(right_nb, style="Panel.TFrame")
+    right_nb.add(tab_prop, text="Properties")
+    ttk.Label(tab_prop, text="Selected Object Attributes", style="Header.TLabel").pack(
+        side="top", fill="x"
+    )
+    prop_tv = ttk.Treeview(
+        tab_prop, columns=("attr", "val"), show="headings", selectmode="browse"
+    )
+    prop_tv.heading("attr", text="Attribute")
+    prop_tv.column("attr", width=105, anchor="w")
+    prop_tv.heading("val", text="Value")
+    prop_tv.column("val", width=155, anchor="w")
+    prop_tv.pack(fill="both", expand=True)
+
+    # --- Summary Tab ---
+    tab_sum = ttk.Frame(right_nb, style="Panel.TFrame")
+    right_nb.add(tab_sum, text="Summary")
+    ttk.Label(tab_sum, text="Design & Timing QoR", style="Header.TLabel").pack(
+        side="top", fill="x"
+    )
+    sum_tv = ttk.Treeview(
+        tab_sum, columns=("metric", "val"), show="headings", selectmode="browse"
+    )
+    sum_tv.heading("metric", text="Metric")
+    sum_tv.column("metric", width=112, anchor="w")
+    sum_tv.heading("val", text="Value")
+    sum_tv.column("val", width=148, anchor="e")
+    sum_tv.pack(fill="both", expand=True)
+    sum_btns = ttk.Frame(tab_sum)
+    sum_btns.pack(side="bottom", fill="x", padx=4, pady=3)
+    ttk.Button(sum_btns, text="Run STA", style="Accent.TButton",
+               command=lambda: exec_cmd("eval_timing")).pack(
+        side="left", expand=True, fill="x", padx=(0, 2)
+    )
+    ttk.Button(sum_btns, text="Run DRC", command=lambda: exec_cmd("eval_drc")).pack(
+        side="left", expand=True, fill="x", padx=(2, 0)
+    )
+
+    # ------------------------------------------------------------------
+    # Coordinate Transforms & Pure-Black CAD Rendering
+    # ------------------------------------------------------------------
+    def _w2s(wx: float, wy: float) -> tuple[float, float]:
+        sc = state["scale"]
+        sx = state["off_x"] + wx * sc
+        sy = (state["off_y"] - wy * sc) if state["y_up"] else (state["off_y"] + wy * sc)
+        return sx, sy
+
+    def _s2w(sx: float, sy: float) -> tuple[float, float]:
+        sc = state["scale"] or 1.0
+        wx = (sx - state["off_x"]) / sc
+        wy = ((state["off_y"] - sy) / sc) if state["y_up"] else ((sy - state["off_y"]) / sc)
+        return wx, wy
+
+    def _ensure_layout_cache() -> dict[str, Any]:
+        if state["layout_cache"] is None:
+            sc = rpc.layout(state["bound"], state["path_idx"])
+            state["layout_cache"] = sc
+            _rebuild_mask_layers(sc.get("layer_entries", []))
+            _rebuild_layer_rows()
+        return state["layout_cache"]
+
+    def _sync_scene_bounds() -> None:
+        cur_mode = state["mode"]
+        if cur_mode == "schematic":
+            state["y_up"] = False
+            paths = state["paths"]
+            if paths:
+                idx = max(0, min(len(paths) - 1, state["path_idx"]))
+                sch = _gui_schematic_scene(paths[idx])
+                state["scene_bounds"] = (0.0, 0.0, sch["width"], sch["height"])
+            else:
+                state["scene_bounds"] = (0.0, 0.0, 800.0, 420.0)
+        elif cur_mode == "layout":
+            state["y_up"] = True
+            sc = _ensure_layout_cache()
+            state["scene_bounds"] = (
+                sc.get("view_box") or sc.get("die") or (0.0, 0.0, 800.0, 420.0)
+            )
+        else:
+            state["y_up"] = False
+
+    def fit_view() -> None:
+        _sync_scene_bounds()
+        cw = max(100, canvas.winfo_width())
+        ch = max(100, canvas.winfo_height())
+        x0, y0, x1, y1 = state["scene_bounds"]
+        w = max(1.0, x1 - x0)
+        h = max(1.0, y1 - y0)
+        sc = min((cw * 0.90) / w, (ch * 0.88) / h)
+        state["scale"] = max(1e-4, sc)
+        cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        state["off_x"] = cw * 0.5 - cx * state["scale"]
+        if state["y_up"]:
+            state["off_y"] = ch * 0.5 + cy * state["scale"]
+        else:
+            state["off_y"] = ch * 0.5 - cy * state["scale"]
+        st_zoom_var.set(f"Zoom: {int(state['scale'] * 100)}%")
+        redraw()
+
+    def zoom_by(factor: float, anchor: tuple[float, float] | None = None) -> None:
+        cw = max(100, canvas.winfo_width())
+        ch = max(100, canvas.winfo_height())
+        ax, ay = anchor if anchor is not None else (cw * 0.5, ch * 0.5)
+        wx, wy = _s2w(ax, ay)
+        state["scale"] = max(1e-4, min(1000.0, state["scale"] * factor))
+        sc = state["scale"]
+        state["off_x"] = ax - wx * sc
+        state["off_y"] = (ay + wy * sc) if state["y_up"] else (ay - wy * sc)
+        st_zoom_var.set(f"Zoom: {int(sc * 100)}%")
+        redraw()
+
+    def _draw_grid(cw: int, ch: int) -> None:
+        if not state["layers"]["grid"].get():
+            return
+        step = 28
+        gcol = state["layer_colors"].get("grid", t["grid_major"])
+        for idx, x in enumerate(range(0, cw + step, step)):
+            col = gcol if idx % 4 == 0 else t["grid_minor"]
+            canvas.create_line(x, 0, x, ch, fill=col)
+        for idx, y in enumerate(range(0, ch + step, step)):
+            col = gcol if idx % 4 == 0 else t["grid_minor"]
+            canvas.create_line(0, y, cw, y, fill=col)
+
+    def _draw_empty_banner(cw: int, ch: int, line1: str, line2: str) -> None:
+        cx, cy = cw * 0.5, ch * 0.5
+        canvas.create_rectangle(
+            cx - 250, cy - 34, cx + 250, cy + 34,
+            fill="#04120A", outline=t["layer_cell"], width=1,
+        )
+        canvas.create_text(cx, cy - 10, text=line1, fill=t["layer_clk"], font=f_mono_b)
+        canvas.create_text(cx, cy + 12, text=line2, fill=t["layer_label"], font=f_mono_sm)
+
+    def _redraw_schematic(cw: int, ch: int) -> None:
+        state["y_up"] = False
+        paths = state["paths"]
+        if not paths:
+            state["scene_bounds"] = (0.0, 0.0, 800.0, 420.0)
+            _draw_empty_banner(
+                cw, ch,
+                "NO TIMING PATH LOADED",
+                "Use File > Load (.lib/.v/.sdc) or run eval_timing in Console",
+            )
+            return
+        idx = max(0, min(len(paths) - 1, state["path_idx"]))
+        path_data = paths[idx]
+        scene = _gui_schematic_scene(path_data)
+        state["scene_bounds"] = (0.0, 0.0, scene["width"], scene["height"])
+        sc = state["scale"]
+        lc = state["layer_colors"]
+        show_lbl = bool(state["layers"]["labels"].get())
+        show_dly = bool(state["show_delays"].get()) and state["layers"]["delays"].get()
+        show_net_names = bool(state["show_nets"].get())
+        sel = state["selected"]
+        sel_pin_id = sel[1] if (sel is not None and sel[0] == "pin") else INVALID_ID
+        sel_net_id = sel[1] if (sel is not None and sel[0] == "net") else INVALID_ID
+
+        # Header CAD overlay inside black viewport
+        slack_str = rpc.fmt_time(path_data["slack_ps"])
+        hdr = (
+            f"PATH #{idx + 1} [{path_data['bound'].upper()}]   "
+            f"SLACK: {slack_str}   STAGES: {path_data['stage_count']}   "
+            f"GATES: {len(scene['nodes'])}"
+        )
+        canvas.create_text(10, 12, text=hdr, fill=t["layer_clk"], font=f_mono_b, anchor="w")
+
+        # Draw routed exact pin-to-pin orthogonal nets first
+        if state["layers"]["nets"].get() or state["layers"]["crit_path"].get():
+            for edge in scene["edges"]:
+                is_clk = edge["is_clk"]
+                if is_clk and not state["layers"]["clocks"].get():
+                    continue
+                spts = [_w2s(wx, wy) for wx, wy in edge["pts"]]
+                flat = [c for pt in spts for c in pt]
+                is_net_sel = sel_net_id != INVALID_ID and edge["net_id"] == sel_net_id
+                col = (
+                    lc["clocks"]
+                    if (is_clk or is_net_sel)
+                    else (lc["crit_path"] if state["layers"]["crit_path"].get() else lc["nets"])
+                )
+                lw_net = 3 if is_net_sel else (2 if sc >= 0.45 else 1)
+                canvas.create_line(*flat, fill=col, width=lw_net)
+                state["net_hits"].append(
+                    {
+                        "pts": spts,
+                        "net_id": edge["net_id"],
+                        "net_name": edge["net_name"],
+                        "net_short": edge["net_short"],
+                        "delay_ps": edge["delay_ps"],
+                        "edge": edge["edge"],
+                        "src_pin": edge["src_pin"],
+                        "dst_pin": edge["dst_pin"],
+                    }
+                )
+                # Label net name above & delay below horizontal gap segment when wide enough
+                if len(spts) >= 2 and sc >= 0.50:
+                    seg_len = abs(spts[1][0] - spts[0][0])
+                    if len(spts) == 2 and seg_len >= 56:
+                        mx = (spts[0][0] + spts[1][0]) * 0.5
+                        my = spts[0][1]
+                        if show_net_names and edge["net_short"]:
+                            canvas.create_text(
+                                mx, my - 9, text=edge["net_short"][:18],
+                                fill=t["layer_net"], font=f_mono_sm,
+                            )
+                        if show_dly and sc >= 0.58:
+                            d_str = rpc.fmt_time(edge["delay_ps"])
+                            canvas.create_text(
+                                mx, my + 10, text=f"{edge['edge']} {d_str}",
+                                fill=t["layer_delay"], font=f_mono_sm,
+                            )
+
+        # Draw IEEE/MIL-STD cell / FF / port CAD symbols with exact real pins
+        for node in scene["nodes"]:
+            is_port = node["is_port"]
+            is_seq = node["is_seq"]
+            if is_port and not state["layers"]["ports"].get():
+                continue
+            if is_seq and not state["layers"]["seq"].get():
+                continue
+            if not is_port and not is_seq and not state["layers"]["cells"].get():
+                continue
+
+            x0, y0 = _w2s(node["x"], node["y"])
+            x1, y1 = _w2s(node["x"] + node["w"], node["y"] + node["h"])
+            is_sel = (
+                sel is not None
+                and (
+                    (is_port and sel[0] == "port" and sel[1] == node["in_pin_id"])
+                    or (not is_port and sel[0] == "inst" and sel[1] == node["inst_id"])
+                )
+            )
+            outline = t["layer_crit"] if is_sel else (
+                t["layer_port"] if is_port else (t["layer_seq"] if is_seq else t["layer_cell"])
+            )
+            fill = t["layer_seq_fill"] if is_seq else t["layer_cell_fill"]
+            lw = 2 if is_sel else 1
+            sym = node["sym"]
+
+            _draw_gate_symbol(
+                canvas, sym, x0, y0, x1, y1, fill, outline, lw, t,
+                is_sel=is_sel, in_pin=node["in_pin"], out_pin=node["out_pin"],
+                sc=sc, f_mono_sm=f_mono_sm, show_lbl=show_lbl,
+                node=node, w2s=_w2s, pin_hit_out=state["pin_hits"],
+                sel_pin_id=sel_pin_id,
+            )
+            if show_lbl and sc >= 0.38:
+                canvas.create_text(
+                    (x0 + x1) * 0.5, y0 - 12,
+                    text=node["short_name"][:30], fill=t["layer_label"], font=f_mono_sm,
+                )
+                ref_y = (y0 + y1) * 0.5 if sym["kind"] == "port" else (
+                    (y1 + 20) if sym["kind"] == "dff" and node.get("aux_pins") else (y1 + 11)
+                )
+                canvas.create_text(
+                    (x0 + x1) * 0.5, ref_y,
+                    text=node["ref_name"][:22], fill=t["layer_port"], font=f_mono_sm,
+                )
+            if show_dly and sc >= 0.48 and not is_port:
+                arr_txt = rpc.fmt_time(node["out_arr_ps"])
+                at_y = (y1 + 33) if sym["kind"] == "dff" and node.get("aux_pins") else (y1 + 24)
+                canvas.create_text(
+                    (x0 + x1) * 0.5, at_y,
+                    text=f"AT {arr_txt}", fill=t["layer_delay"], font=f_mono_sm,
+                )
+
+            kind = "port" if is_port else "inst"
+            oid = node["in_pin_id"] if is_port else node["inst_id"]
+            state["hit_boxes"].append((x0, y0, x1, y1, kind, oid, node["inst_name"], node))
+
+        # Store current primary scene nodes by key for additive cone expansion layout.
+        base_by_key: dict[int, dict[str, Any]] = {}
+        for bn in scene["nodes"]:
+            bk = -(bn["in_pin_id"] + 1) if bn["is_port"] else bn["inst_id"]
+            base_by_key[bk] = bn
+        state["base_nodes_by_key"] = base_by_key
+
+        # Draw expanded fanin/fanout edges & gates in crisp engineering green!
+        if state["extra_nodes"] or state["extra_edges"]:
+            all_nodes: dict[int, dict[str, Any]] = dict(base_by_key)
+            all_nodes.update(state["extra_nodes"])
+            if state["layers"]["nets"].get():
+                for ee in state["extra_edges"]:
+                    sn = all_nodes.get(ee["src_key"])
+                    dn = all_nodes.get(ee["dst_key"])
+                    if sn is None or dn is None:
+                        continue
+                    pa = sn.get("pin_anchors", {}).get(ee["src_pin"])
+                    pb = dn.get("pin_anchors", {}).get(ee["dst_pin"])
+                    x0w, y0w = (pa["x"], pa["y"]) if pa else (sn["x"] + sn["w"], sn["cy"])
+                    x1w, y1w = (pb["x"], pb["y"]) if pb else (dn["x"], dn["cy"])
+                    if x1w >= x0w + 8.0:
+                        mxw = (x0w + x1w) * 0.5
+                        wpts = [(x0w, y0w), (mxw, y0w), (mxw, y1w), (x1w, y1w)]
+                    else:
+                        mid_yw = min(sn["y"], dn["y"]) - 24.0
+                        wpts = [
+                            (x0w, y0w), (x0w + 18.0, y0w), (x0w + 18.0, mid_yw),
+                            (x1w - 18.0, mid_yw), (x1w - 18.0, y1w), (x1w, y1w),
+                        ]
+                    spts = [_w2s(wx, wy) for wx, wy in wpts]
+                    flat = [c for pt in spts for c in pt]
+                    is_nsel = sel_net_id != INVALID_ID and ee["net_id"] == sel_net_id
+                    ncol = t["layer_clk"] if (ee["is_clk"] or is_nsel) else t["layer_net"]
+                    canvas.create_line(
+                        *flat, fill=ncol, width=3 if is_nsel else 1, dash=() if is_nsel else (5, 2)
+                    )
+                    state["net_hits"].append(
+                        {
+                            "pts": spts, "net_id": ee["net_id"], "net_name": ee["net_name"],
+                            "net_short": ee["net_short"], "delay_ps": math.nan, "edge": "",
+                            "src_pin": ee["src_pin"], "dst_pin": ee["dst_pin"],
+                        }
+                    )
+                    if show_net_names and sc >= 0.52 and ee["net_short"] and len(spts) >= 4:
+                        mx_s = spts[1][0]
+                        my_s = (spts[1][1] + spts[2][1]) * 0.5
+                        canvas.create_text(
+                            mx_s, my_s - 6, text=ee["net_short"][:16],
+                            fill=t["layer_delay"], font=f_mono_sm,
+                        )
+
+            for ex_node in state["extra_nodes"].values():
+                is_port = ex_node["is_port"]
+                is_seq = ex_node["is_seq"]
+                x0, y0 = _w2s(ex_node["x"], ex_node["y"])
+                x1, y1 = _w2s(ex_node["x"] + ex_node["w"], ex_node["y"] + ex_node["h"])
+                is_sel = sel is not None and (
+                    (is_port and sel[0] == "port" and sel[1] == ex_node["in_pin_id"])
+                    or (not is_port and sel[0] == "inst" and sel[1] == ex_node["inst_id"])
+                )
+                outline = t["layer_crit"] if is_sel else t["layer_delay"]
+                fill = t["layer_seq_fill"] if is_seq else "#05190E"
+                _draw_gate_symbol(
+                    canvas, ex_node["sym"], x0, y0, x1, y1, fill, outline, 2 if is_sel else 1, t,
+                    is_sel=is_sel, in_pin=ex_node["in_pin"], out_pin=ex_node["out_pin"],
+                    sc=sc, f_mono_sm=f_mono_sm, show_lbl=show_lbl,
+                    node=ex_node, w2s=_w2s, pin_hit_out=state["pin_hits"],
+                    sel_pin_id=sel_pin_id,
+                )
+                if show_lbl and sc >= 0.38:
+                    canvas.create_text(
+                        (x0 + x1) * 0.5, y0 - 12, text=ex_node["short_name"][:30],
+                        fill=t["layer_delay"], font=f_mono_sm,
+                    )
+                    ry = (y0 + y1) * 0.5 if ex_node["sym"]["kind"] == "port" else (y1 + 11)
+                    canvas.create_text(
+                        (x0 + x1) * 0.5, ry, text=ex_node["ref_name"][:22],
+                        fill=t["layer_port"], font=f_mono_sm,
+                    )
+                ek = "port" if is_port else "inst"
+                eoid = ex_node["in_pin_id"] if is_port else ex_node["inst_id"]
+                state["hit_boxes"].append(
+                    (x0, y0, x1, y1, ek, eoid, ex_node["inst_name"], ex_node)
+                )
+
+            for ov in state["extra_overflow"]:
+                for ph in state["pin_hits"]:
+                    if ph["id"] == ov["pin_id"]:
+                        canvas.create_text(
+                            ph["x"] + 8, ph["y"] + 12,
+                            text=f"+{ov['extra_count']} more on {ov['net_short']}",
+                            fill=t["layer_clk"], font=f_mono_sm, anchor="w",
+                        )
+                        break
+
+    def _redraw_layout(cw: int, ch: int) -> None:
+        state["y_up"] = True
+        scene = _ensure_layout_cache()
+        if not scene["has_layout"]:
+            state["scene_bounds"] = (0.0, 0.0, 800.0, 420.0)
+            _draw_empty_banner(
+                cw, ch,
+                "NO PHYSICAL DEF / LEF / GDS LOADED",
+                "Use File > Load DEF / LEF / GDSII... or switch to Schematic",
+            )
+            return
+
+        lc = state["layer_colors"]
+        mvars = state["mask_layer_vars"]
+        mcols = state["mask_layer_colors"]
+        src = scene.get("source", "def")
+        die = scene["die"]
+        state["scene_bounds"] = scene.get("view_box") or die
+        show_lbl = bool(state["layers"]["labels"].get())
+
+        if src == "gds":
+            lcolors = {
+                lk: mcols.get(lk, col) for lk, col, _c in scene.get("layer_entries", [])
+            }
+            # Draw placed SREF cell instances first
+            if state["layers"]["cells"].get() and (
+                "SREF_CELLS" not in mvars or mvars["SREF_CELLS"].get()
+            ):
+                scol = lcolors.get("SREF_CELLS", lc["cells"])
+                for sname, bx0, by0, bx1, by1 in scene.get("gds_srefs", []):
+                    sx0, sy0 = _w2s(bx0, by1)
+                    sx1, sy1 = _w2s(bx1, by0)
+                    if abs(sx1 - sx0) < 0.7 and abs(sy1 - sy0) < 0.7:
+                        continue
+                    canvas.create_rectangle(
+                        sx0, sy0, sx1, sy1, fill="#05180D", outline=scol, width=1
+                    )
+                    if show_lbl and (sx1 - sx0) >= 48:
+                        canvas.create_text(
+                            (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5,
+                            text=sname.rsplit("__", 1)[-1][:12],
+                            fill=lc["labels"], font=f_mono_sm,
+                        )
+            # Draw top-level GDS polygons / power rails / routing
+            for sh in scene.get("gds_shapes", []):
+                lk = sh["layer"]
+                if lk in mvars and not mvars[lk].get():
+                    continue
+                col = lcolors.get(lk, lc["nets"])
+                rect = sh.get("rect")
+                if rect is not None:
+                    sx0, sy0 = _w2s(rect[0], rect[3])
+                    sx1, sy1 = _w2s(rect[2], rect[1])
+                    if abs(sx1 - sx0) < 0.6 and abs(sy1 - sy0) < 0.6:
+                        continue
+                    canvas.create_rectangle(sx0, sy0, sx1, sy1, fill="", outline=col, width=1)
+                else:
+                    spts = [_w2s(wx, wy) for wx, wy in sh["pts"]]
+                    flat = [c for pt in spts for c in pt]
+                    if sh["kind"] == "boundary" and len(flat) >= 6:
+                        canvas.create_polygon(*flat, fill="", outline=col, width=1)
+                    elif len(flat) >= 4:
+                        canvas.create_line(*flat, fill=col, width=1)
+            canvas.create_text(
+                10, 12,
+                text=(
+                    f"GDSII TOP: {scene.get('top_struct', '?')}   "
+                    f"SREF CELLS: {len(scene.get('gds_srefs', []))}   "
+                    f"SHAPES: {len(scene.get('gds_shapes', []))}"
+                ),
+                fill=t["layer_clk"], font=f_mono_b, anchor="w",
+            )
+            return
+
+        if src == "lef":
+            m_pin_col = mcols.get("Metal1", lc["ports"])
+            for mname, x0, y0, x1, y1, _npins, pshapes, oshapes in scene.get("lef_macros", []):
+                sx0, sy0 = _w2s(x0, y1)
+                sx1, sy1 = _w2s(x1, y0)
+                if state["layers"]["cells"].get():
+                    canvas.create_rectangle(
+                        sx0, sy0, sx1, sy1, fill=t["layer_cell_fill"],
+                        outline=lc["cells"], width=1,
+                    )
+                if state["layers"]["blockages"].get() and (sx1 - sx0) >= 12:
+                    for ox0, oy0, ox1, oy1 in oshapes:
+                        ax0, ay0 = _w2s(x0 + ox0, y0 + oy1)
+                        ax1, ay1 = _w2s(x0 + ox1, y0 + oy0)
+                        canvas.create_rectangle(
+                            ax0, ay0, ax1, ay1, fill=lc["blockages"],
+                            stipple="gray25", outline="",
+                        )
+                if state["layers"]["ports"].get() and (sx1 - sx0) >= 10:
+                    for plk, px0, py0, px1, py1 in pshapes:
+                        if plk in mvars and not mvars[plk].get():
+                            continue
+                        ax0, ay0 = _w2s(x0 + px0, y0 + py1)
+                        ax1, ay1 = _w2s(x0 + px1, y0 + py0)
+                        canvas.create_rectangle(
+                            ax0, ay0, ax1, ay1, fill="",
+                            outline=mcols.get(plk, m_pin_col), width=1,
+                        )
+                if show_lbl and (sx1 - sx0) >= 34:
+                    max_ch = max(4, int((sx1 - sx0) / 6.5))
+                    canvas.create_text(
+                        (sx0 + sx1) * 0.5, sy1 + 7,
+                        text=mname[:max_ch], fill=lc["labels"], font=f_mono_sm,
+                    )
+            canvas.create_text(
+                10, 12,
+                text=f"LEF MACRO LIBRARY   MACROS: {len(scene.get('lef_macros', []))}",
+                fill=t["layer_clk"], font=f_mono_b, anchor="w",
+            )
+            return
+
+        # DEF / DB physical view
+        if state["layers"]["rows"].get():
+            rcol = lc["rows"]
+            for row_t in scene["rows"]:
+                rx0, ry0, rx1, ry1 = row_t[0], row_t[1], row_t[2], row_t[3]
+                ns = int(row_t[4]) if len(row_t) > 4 else 1
+                sx0, sy0 = _w2s(rx0, ry1)
+                sx1, sy1 = _w2s(rx1, ry0)
+                canvas.create_rectangle(
+                    sx0, sy0, sx1, sy1,
+                    fill="#062112", stipple="gray25", outline=rcol, width=1,
+                )
+                # Draw individual site vertical tick marks when wide enough
+                if ns > 1 and (sx1 - sx0) / ns >= 3.0:
+                    step_px = (sx1 - sx0) / ns
+                    for si in range(1, min(ns, 200)):
+                        tx = sx0 + si * step_px
+                        canvas.create_line(tx, sy0, tx, sy1, fill=rcol)
+        if state["layers"]["nets"].get() and state["scale"] >= 0.45:
+            for tr in scene.get("tracks", []):
+                lk = tr["layer"]
+                if lk in mvars and not mvars[lk].get():
+                    continue
+                tcol = mcols.get(lk, "#0E3F24")
+                step_stride = max(1, tr["count"] // 24)
+                for k in range(0, tr["count"], step_stride):
+                    pos_w = tr["start"] + k * tr["step"]
+                    if tr["orient"] == "Y":
+                        if die[1] <= pos_w <= die[3]:
+                            a0, b0 = _w2s(die[0], pos_w)
+                            a1, b1 = _w2s(die[2], pos_w)
+                            canvas.create_line(a0, b0, a1, b1, fill=tcol, dash=(1, 4))
+                    elif die[0] <= pos_w <= die[2]:
+                        a0, b0 = _w2s(pos_w, die[1])
+                        a1, b1 = _w2s(pos_w, die[3])
+                        canvas.create_line(a0, b0, a1, b1, fill=tcol, dash=(1, 4))
+        if state["layers"]["blockages"].get():
+            for bx0, by0, bx1, by1 in scene["blockages"]:
+                sx0, sy0 = _w2s(bx0, by1)
+                sx1, sy1 = _w2s(bx1, by0)
+                canvas.create_rectangle(
+                    sx0, sy0, sx1, sy1, fill=lc["blockages"],
+                    stipple="gray25", outline=lc["cells"],
+                )
+        for c in scene.get("def_comps", []):
+            if c["is_seq"] and not state["layers"]["seq"].get():
+                continue
+            if not c["is_seq"] and not state["layers"]["cells"].get():
+                continue
+            sx0, sy0 = _w2s(c["x0"], c["y1"])
+            sx1, sy1 = _w2s(c["x1"], c["y0"])
+            col = lc["seq"] if c["is_seq"] else (
+                t["grid_major"] if c["is_fill"] else lc["cells"]
+            )
+            canvas.create_rectangle(
+                sx0, sy0, sx1, sy1,
+                fill=t["layer_seq_fill"] if c["is_seq"] else t["layer_cell_fill"],
+                outline=col, width=1,
+            )
+            state["hit_boxes"].append((sx0, sy0, sx1, sy1, "inst", INVALID_ID, c["name"], None))
+            if show_lbl and (sx1 - sx0) >= 28:
+                canvas.create_text(
+                    (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5,
+                    text=c["name"][:10], fill=lc["labels"], font=f_mono_sm,
+                )
+        if state["layers"]["ports"].get():
+            pcol = lc["ports"]
+            for pt in scene.get("def_pins", []):
+                lk = pt["layer"]
+                if lk in mvars and not mvars[lk].get():
+                    continue
+                sx, sy = _w2s(pt["x"], pt["y"])
+                canvas.create_rectangle(
+                    sx - 3, sy - 3, sx + 3, sy + 3,
+                    fill=mcols.get(lk, pcol), outline=lc["die"], width=1,
+                )
+                if show_lbl and state["scale"] >= 1.1:
+                    canvas.create_text(
+                        sx + 5, sy, text=pt["name"], fill=lc["labels"],
+                        font=f_mono_sm, anchor="w",
+                    )
+        sel = state["selected"]
+        for iid, cx0, cy0, cx1, cy1, is_seq, is_spare in scene["cells"]:
+            if is_spare and not state["layers"]["spares"].get():
+                continue
+            if is_seq and not state["layers"]["seq"].get():
+                continue
+            if not is_seq and not is_spare and not state["layers"]["cells"].get():
+                continue
+            sx0, sy0 = _w2s(cx0, cy1)
+            sx1, sy1 = _w2s(cx1, cy0)
+            is_sel = sel is not None and sel[0] == "inst" and sel[1] == iid
+            col = (
+                lc["crit_path"]
+                if is_sel
+                else (lc["spares"] if is_spare else (lc["seq"] if is_seq else lc["cells"]))
+            )
+            canvas.create_rectangle(
+                sx0, sy0, sx1, sy1,
+                fill=t["layer_seq_fill"] if is_seq else t["layer_cell_fill"],
+                outline=col, width=2 if is_sel else 1,
+            )
+            state["hit_boxes"].append((sx0, sy0, sx1, sy1, "inst", iid, f"inst#{iid}", None))
+        if state["layers"]["die"].get():
+            sx0, sy0 = _w2s(die[0], die[3])
+            sx1, sy1 = _w2s(die[2], die[1])
+            canvas.create_rectangle(sx0, sy0, sx1, sy1, outline=lc["die"], width=1)
+        if state["layers"]["crit_path"].get() and len(scene["flightline"]) >= 2:
+            flat_f: list[float] = []
+            for fx, fy in scene["flightline"]:
+                sx, sy = _w2s(fx, fy)
+                flat_f.extend((sx, sy))
+            canvas.create_line(*flat_f, fill=lc["crit_path"], width=2)
+            for fx, fy in scene["flightline"]:
+                sx, sy = _w2s(fx, fy)
+                canvas.create_oval(
+                    sx - 3, sy - 3, sx + 3, sy + 3, fill=t["layer_clk"], outline=lc["crit_path"]
+                )
+
+    def _redraw_histogram(cw: int, ch: int) -> None:
+        state["y_up"] = False
+        hist = rpc.histogram(state["bound"], 16)
+        if not hist["bins"]:
+            _draw_empty_banner(
+                cw, ch,
+                "NO ENDPOINT SLACKS AVAILABLE",
+                "Load design + SDC and run eval_timing to view slack distribution",
+            )
+            return
+        pad_l, pad_r, pad_t, pad_b = 64, 34, 42, 62
+        pw = max(100, cw - pad_l - pad_r)
+        ph = max(80, ch - pad_t - pad_b)
+        max_c = max(1, max(b["count"] for b in hist["bins"]))
+        canvas.create_text(
+            pad_l, 16,
+            text=(
+                f"ENDPOINT SLACK HISTOGRAM [{state['bound'].upper()}]   "
+                f"N={hist['count']}   MIN={rpc.fmt_time( hist['min_ps'])}   "
+                f"MAX={rpc.fmt_time( hist['max_ps'])}"
+            ),
+            fill=t["layer_clk"], font=f_mono_b, anchor="w",
+        )
+        canvas.create_line(pad_l, pad_t, pad_l, pad_t + ph, fill=t["layer_die"])
+        canvas.create_line(pad_l, pad_t + ph, pad_l + pw, pad_t + ph, fill=t["layer_die"])
+        bw = pw / len(hist["bins"])
+        for i, b in enumerate(hist["bins"]):
+            bh = (b["count"] / max_c) * (ph - 12)
+            x0 = pad_l + i * bw + 3
+            x1 = pad_l + (i + 1) * bw - 3
+            y1 = pad_t + ph
+            y0 = y1 - bh
+            if b["failing"]:
+                canvas.create_rectangle(
+                    x0, y0, x1, y1, fill="#0D2B19", stipple="gray50",
+                    outline=t["layer_crit"], width=2,
+                )
+            else:
+                canvas.create_rectangle(
+                    x0, y0, x1, y1, fill=t["green"], outline=t["layer_clk"], width=1,
+                )
+            if b["count"] > 0:
+                canvas.create_text(
+                    (x0 + x1) * 0.5, y0 - 8, text=str(b["count"]),
+                    fill=t["layer_label"], font=f_mono_sm,
+                )
+            if i % 2 == 0:
+                lbl = rpc.fmt_time( b["lo_ps"]).split()[0]
+                canvas.create_text(
+                    (x0 + x1) * 0.5, y1 + 12, text=lbl,
+                    fill=t["layer_delay"], font=f_mono_sm,
+                )
+
+    def redraw() -> None:
+        canvas.delete("all")
+        state["hit_boxes"].clear()
+        state["pin_hits"].clear()
+        state["net_hits"].clear()
+        cw = max(100, canvas.winfo_width())
+        ch = max(100, canvas.winfo_height())
+        _draw_grid(cw, ch)
+        cur_mode = state["mode"]
+        if cur_mode == "schematic":
+            _redraw_schematic(cw, ch)
+        elif cur_mode == "layout":
+            _redraw_layout(cw, ch)
+        else:
+            _redraw_histogram(cw, ch)
+        canvas.create_text(
+            cw - 10, 12,
+            text=f"Open_Timing_ECO {__version__} · ps/pF/um",
+            fill=t["grid_major"], font=f_mono_sm, anchor="ne",
+        )
+        _draw_hover_and_ruler()
+
+    # ------------------------------------------------------------------
+    # Refreshers & Event Wiring
+    # ------------------------------------------------------------------
+    def _inspect_object(kind: str, oid: int, label: str = "") -> None:
+        name = label or f"{kind}#{oid}"
+        state["selected"] = (kind, oid, name)
+        st_sel_var.set(f"Sel: {name[:24]}")
+        prop_tv.delete(*prop_tv.get_children())
+        for attr, val in rpc.props(kind, oid):
+            prop_tv.insert("", "end", values=(attr, val))
+        redraw()
+
+    def _clear_selection() -> None:
+        state["selected"] = None
+        st_sel_var.set("Sel: None")
+        prop_tv.delete(*prop_tv.get_children())
+        redraw()
+
+    def _switch_mode(new_mode: str) -> None:
+        state["mode"] = new_mode
+        mode_var.set(new_mode)
+        fit_view()
+
+    def _clear_expanded_cone() -> None:
+        state["extra_nodes"].clear()
+        state["extra_edges"].clear()
+        state["extra_overflow"].clear()
+
+    def _switch_bound(new_bound: str) -> None:
+        state["bound"] = new_bound
+        bound_var.set(new_bound)
+        state["path_idx"] = 0
+        path_num_var.set("1")
+        _clear_expanded_cone()
+        refresh_paths_table()
+        fit_view()
+
+    def _toggle_grid() -> None:
+        cur = bool(state["layers"]["grid"].get())
+        state["layers"]["grid"].set(not cur)
+        _sync_grid_label()
+
+    def _select_path_num() -> None:
+        try:
+            n = int(path_num_var.get())
+        except ValueError:
+            n = 1
+        state["path_idx"] = max(0, min(max(0, len(state["paths"]) - 1), n - 1))
+        path_num_var.set(str(state["path_idx"] + 1))
+        _clear_expanded_cone()
+        _populate_stages()
+        fit_view()
+
+    def _build_extra_node_geom(nd: dict[str, Any], wx: float, wy: float) -> dict[str, Any]:
+        sym = nd["sym"]
+        kind = sym["kind"]
+        stub = 22.0
+        if nd["is_port"]:
+            w, h = 86.0, 28.0
+            left_ins, aux_pins, outs = [], [], []
+        else:
+            left_ins, aux_pins, outs = _order_inst_pins(nd.get("inst_pins", []), kind)
+            n_l = max(1, len(left_ins))
+            if kind in ("aoi", "ao", "oai", "oa"):
+                w, h = 146.0, max(86.0, 28.0 + 22.0 * n_l)
+            elif kind == "dff":
+                w, h = 136.0, max(70.0, 18.0 * n_l + 16.0)
+            elif kind in ("inv", "buf"):
+                w, h = 96.0, 46.0
+            else:
+                w, h = (114.0 if n_l <= 2 else 124.0), max(56.0, 20.0 + 16.0 * n_l)
+        nd = dict(nd)
+        nd.update(
+            {
+                "x": wx, "y": wy, "w": w, "h": h, "cx": wx + w * 0.5, "cy": wy + h * 0.5,
+                "stub": stub, "left_ins": left_ins, "aux_pins": aux_pins, "out_pins": outs,
+                "total_pin_count": len(left_ins) + len(aux_pins) + len(outs),
+            }
+        )
+        anchors: dict[str, dict[str, Any]] = {}
+        if nd["is_port"]:
+            for pk, px, sd, dr in (
+                (nd["in_pin"], wx, "left", "in"), (nd["out_pin"], wx + w, "right", "out")
+            ):
+                anchors[pk] = {
+                    "x": px, "y": wy + h * 0.5, "side": sd, "dir": dr, "id": nd["in_pin_id"],
+                    "short": pk, "name": nd["inst_name"], "net_id": nd["out_net_id"],
+                    "net_short": nd["out_net_short"], "is_inv": False,
+                    "is_clk": nd["is_clk"], "arr_ps": math.nan,
+                }
+        elif kind in ("aoi", "ao", "oai", "oa"):
+            grp_lists, grp_sizes = _split_compound_pins(left_ins, sym["groups"])
+            nd["sym"] = dict(sym, groups=grp_sizes)
+            nd["compound_groups"] = grp_lists
+            slot_h = (h * 0.90) / max(1, len(grp_lists))
+            for gi, gpins in enumerate(grp_lists):
+                gy0 = wy + h * 0.05 + gi * slot_h + 2.0
+                gy1 = gy0 + slot_h - 4.0
+                for k, p in enumerate(gpins):
+                    py = (gy0 + gy1) * 0.5 if len(gpins) == 1 else (
+                        gy0 + (gy1 - gy0) * (0.28 + 0.44 * k / (len(gpins) - 1))
+                    )
+                    anchors[p["short"]] = {
+                        "x": wx, "y": py, "side": "left", "dir": "in", **p, "arr_ps": math.nan
+                    }
+        else:
+            for k, p in enumerate(left_ins):
+                py = wy + h * 0.5 if len(left_ins) == 1 else (
+                    wy + h * (0.19 + 0.62 * k / (len(left_ins) - 1))
+                )
+                anchors[p["short"]] = {
+                    "x": wx, "y": py, "side": "left", "dir": "in", **p, "arr_ps": math.nan
+                }
+        for k, p in enumerate(aux_pins):
+            px = wx + stub + (w - 2.0 * stub) * ((k + 1) / (len(aux_pins) + 1))
+            anchors[p["short"]] = {
+                "x": px, "y": wy + h + 8.0, "side": "bottom", "dir": "in", **p, "arr_ps": math.nan
+            }
+        for k, p in enumerate(outs):
+            py = wy + h * 0.5 if len(outs) == 1 else (
+                wy + h * (0.28 + 0.44 * k / (len(outs) - 1))
+            )
+            anchors[p["short"]] = {
+                "x": wx + w, "y": py, "side": "right", "dir": "out", **p, "arr_ps": math.nan
+            }
+        nd["pin_anchors"] = anchors
+        return nd
+
+    def _expand_pin_cone(
+        pin_id: int, direction: str = "auto", max_hops: int = 1
+    ) -> None:
+        if state["mode"] != "schematic":
+            _switch_mode("schematic")
+        res = rpc.cone_expand(pin_id, direction=direction, max_hops=max_hops, max_neighbors=8)
+        new_nodes = res.get("nodes", [])
+        new_edges = res.get("edges", [])
+        base_map = state.get("base_nodes_by_key", {})
+        occupied: list[tuple[float, float, float, float]] = [
+            (n["x"] - 16, n["y"] - 26, n["x"] + n["w"] + 16, n["y"] + n["h"] + 42)
+            for n in list(base_map.values()) + list(state["extra_nodes"].values())
+        ]
+
+        def _free_spot(x: float, y: float, w: float, h: float, step_y: float) -> float:
+            for _ in range(40):
+                clash = any(
+                    not (x + w < ox0 or x > ox1 or y + h < oy0 or y > oy1)
+                    for ox0, oy0, ox1, oy1 in occupied
+                )
+                if not clash:
+                    return y
+                y += step_y
+            return y
+
+        placed_cnt = 0
+        for nd in new_nodes:
+            key = nd["key"]
+            if key in base_map or key in state["extra_nodes"]:
+                continue
+            anc = base_map.get(nd.get("anchor_key")) or state["extra_nodes"].get(
+                nd.get("anchor_key")
+            )
+            if anc is None:
+                anc = base_map.get(res.get("origin_key"))
+            depth = int(nd.get("cone_depth", 1))
+            side = nd.get("cone_side", "right")
+            est_w, est_h = 148.0, 96.0
+            if anc is not None:
+                bx = (
+                    anc["x"] - depth * 225.0
+                    if side == "left"
+                    else anc["x"] + anc["w"] + depth * 92.0 + (depth - 1) * 140.0
+                )
+                by = anc["y"] - 118.0 if side == "right" else anc["y"] - 108.0
+            else:
+                bx, by = 60.0, 60.0
+            wy = _free_spot(bx, by, est_w, est_h, 128.0)
+            laid = _build_extra_node_geom(nd, bx, wy)
+            state["extra_nodes"][key] = laid
+            occupied.append(
+                (
+                    laid["x"] - 16,
+                    laid["y"] - 26,
+                    laid["x"] + laid["w"] + 16,
+                    laid["y"] + laid["h"] + 42,
+                )
+            )
+            placed_cnt += 1
+
+        seen_e = {(e["src_pin_id"], e["dst_pin_id"]) for e in state["extra_edges"]}
+        for ee in new_edges:
+            sig = (ee["src_pin_id"], ee["dst_pin_id"])
+            if sig not in seen_e:
+                seen_e.add(sig)
+                state["extra_edges"].append(ee)
+        state["extra_overflow"].extend(res.get("overflow", []))
+
+        msg = (
+            f"Expanded {res['expanded_dir'].upper()} from {res['origin_pin_name']}: "
+            f"+{placed_cnt} gate(s), {len(new_edges)} net link(s)"
+        )
+        if res.get("overflow"):
+            ov0 = res["overflow"][0]
+            msg += f"  [+{ov0['extra_count']} more on {ov0['net_short']}]"
+        console_write(msg, "meta")
+        st_hint_var.set(msg)
+        redraw()
+
+    def _trace_selected(direction: str) -> None:
+        sel = state["selected"]
+        if sel is None:
+            st_hint_var.set("Select a pin or instance first to trace cone.")
+            return
+        if sel[0] == "pin":
+            _expand_pin_cone(sel[1], direction=direction, max_hops=1)
+        cmd = "trace_cone_in -to" if direction == "in" else "trace_cone_out -from"
+        bottom_nb.select(tab_console)
+        exec_cmd(f"{cmd} {sel[2]} -hops 3")
+
+    def _populate_stages() -> None:
+        stages_tv.delete(*stages_tv.get_children())
+        paths = state["paths"]
+        if not paths:
+            return
+        idx = max(0, min(len(paths) - 1, state["path_idx"]))
+        for sg in paths[idx]["stages"]:
+            stages_tv.insert(
+                "", "end",
+                values=(
+                    sg["edge"],
+                    rpc.fmt_time( sg["incr_ps"]),
+                    rpc.fmt_time( sg["arr_ps"]),
+                    rpc.fmt_time( sg["slew_ps"]),
+                    sg["pin_name"],
+                ),
+            )
+
+    def refresh_summary() -> None:
+        ov = rpc.overview()
+        st_top_var.set(f"Top: {ov['top'] or '(none)'}")
+        sum_tv.delete(*sum_tv.get_children())
+        for metric, val in ov["rows"]:
+            sum_tv.insert("", "end", values=(metric, val))
+
+    def refresh_paths_table() -> None:
+        state["paths"] = rpc.paths(state["bound"], 25)
+        paths_tv.delete(*paths_tv.get_children())
+        for i, p in enumerate(state["paths"]):
+            paths_tv.insert(
+                "", "end", iid=str(i),
+                values=(
+                    i + 1,
+                    rpc.fmt_time( p["slack_ps"]),
+                    p["stage_count"],
+                    p["start"],
+                    p["end"],
+                ),
+            )
+        if state["paths"]:
+            state["path_idx"] = max(0, min(len(state["paths"]) - 1, state["path_idx"]))
+            paths_tv.selection_set(str(state["path_idx"]))
+        _populate_stages()
+
+    def refresh_drc_table() -> None:
+        drc_tv.delete(*drc_tv.get_children())
+        for i, row in enumerate(rpc.drc(drc_filter_var.get())):
+            drc_tv.insert(
+                "", "end", iid=str(i),
+                values=(
+                    row["status"],
+                    row["kind"],
+                    row["pin"],
+                    f"{row['limit']:.4f}",
+                    f"{row['actual']:.4f}",
+                    f"{row['slack']:.4f}",
+                ),
+            )
+
+    def refresh_objects_table(*_args: Any) -> None:
+        obj_tv.delete(*obj_tv.get_children())
+        kind = obj_kind_var.get()
+        rows = rpc.objects(kind, obj_filter_var.get(), 300)
+        for row in rows:
+            obj_tv.insert("", "end", iid=f"{kind}:{row['id']}", values=(row["id"], row["name"]))
+
+    def refresh_all(*, refit: bool = False) -> None:
+        state["layout_cache"] = None
+        refresh_summary()
+        refresh_paths_table()
+        refresh_drc_table()
+        refresh_objects_table()
+        if state["mode"] == "layout":
+            _ensure_layout_cache()
+        else:
+            _rebuild_layer_rows()
+        if refit:
+            fit_view()
+        else:
+            redraw()
+
+    def _on_path_row(_evt: Any = None) -> None:
+        sel = paths_tv.selection()
+        if not sel:
+            return
+        state["path_idx"] = int(sel[0])
+        path_num_var.set(str(state["path_idx"] + 1))
+        _clear_expanded_cone()
+        _populate_stages()
+        fit_view()
+
+    def _on_drc_row(_evt: Any = None) -> None:
+        sel = drc_tv.selection()
+        if not sel:
+            return
+        rows = rpc.drc(drc_filter_var.get())
+        idx = int(sel[0])
+        if 0 <= idx < len(rows):
+            _inspect_object("pin", rows[idx]["pin_id"], rows[idx]["pin"])
+
+    def _on_obj_row(_evt: Any = None) -> None:
+        sel = obj_tv.selection()
+        if not sel:
+            return
+        kind, oid_s = sel[0].split(":", 1)
+        _inspect_object(kind, int(oid_s))
+
+    def _on_obj_dbl(_evt: Any = None) -> None:
+        sel = obj_tv.selection()
+        if not sel:
+            return
+        kind, oid_s = sel[0].split(":", 1)
+        vals = obj_tv.item(sel[0], "values")
+        name = str(vals[1]) if len(vals) >= 2 else oid_s
+        if kind in ("inst", "net", "pin", "port", "clk"):
+            bottom_nb.select(tab_console)
+            exec_cmd(f"show_{kind} {name}")
+
+    def _snap_pin(sx: float, sy: float, max_px: float = 12.0) -> dict[str, Any] | None:
+        best: dict[str, Any] | None = None
+        best_d = max_px
+        for ph in state["pin_hits"]:
+            d = math.hypot(sx - ph["x"], sy - ph["y"])
+            if d <= best_d:
+                best_d = d
+                best = ph
+        return best
+
+    def _hit_test(sx: float, sy: float) -> tuple[str, Any] | None:
+        pin = _snap_pin(sx, sy, max_px=9.0)
+        if pin is not None and pin["id"] != INVALID_ID:
+            return ("pin", pin)
+        best_net: dict[str, Any] | None = None
+        best_nd = 6.0
+        for nh in state["net_hits"]:
+            pts = nh["pts"]
+            for i in range(len(pts) - 1):
+                d = _dist_point_to_segment(
+                    sx, sy, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]
+                )
+                if d <= best_nd:
+                    best_nd = d
+                    best_net = nh
+        if best_net is not None and best_net["net_id"] != INVALID_ID:
+            return ("net", best_net)
+        for x0, y0, x1, y1, kind, oid, label, node_ref in reversed(state["hit_boxes"]):
+            if x0 <= sx <= x1 and y0 <= sy <= y1:
+                return (
+                    kind,
+                    {"x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                     "id": oid, "name": label, "node": node_ref},
+                )
+        return None
+
+    def _lookup_pin_arrival_ps(pin_id: int) -> float:
+        paths = state["paths"]
+        if not paths or pin_id == INVALID_ID:
+            return math.nan
+        idx = max(0, min(len(paths) - 1, state["path_idx"]))
+        for sg in paths[idx].get("stages", ()):
+            if int(sg["pin_id"]) == pin_id:
+                return float(sg["arr_ps"])
+        return math.nan
+
+    def _draw_hover_and_ruler() -> None:
+        canvas.delete("eda_overlay")
+        hov = state["hover"]
+        if hov is not None and state["tool"] != "ruler":
+            hkind, hobj = hov
+            if hkind == "pin":
+                px, py = hobj["x"], hobj["y"]
+                canvas.create_rectangle(
+                    px - 6, py - 6, px + 6, py + 6,
+                    outline=t["layer_crit"], width=2, tags="eda_overlay",
+                )
+                canvas.create_oval(
+                    px - 3, py - 3, px + 3, py + 3,
+                    fill=t["layer_clk"], outline="", tags="eda_overlay",
+                )
+            elif hkind == "net":
+                flat = [c for pt in hobj["pts"] for c in pt]
+                canvas.create_line(
+                    *flat, fill=t["layer_clk"], width=3, tags="eda_overlay"
+                )
+            else:
+                canvas.create_rectangle(
+                    hobj["x0"] - 3, hobj["y0"] - 3, hobj["x1"] + 3, hobj["y1"] + 3,
+                    outline=t["layer_clk"], width=1, dash=(4, 2), tags="eda_overlay",
+                )
+
+        # Draw Ctrl+U Physical + Timing Ruler overlay!
+        p1 = state["ruler_p1"]
+        p2 = state["ruler_p2"]
+        if p1 is not None and p2 is not None:
+            sx1, sy1 = _w2s(p1[0], p1[1])
+            sx2, sy2 = _w2s(p2[0], p2[1])
+            canvas.create_line(
+                sx1, sy1, sx2, sy2, fill=t["layer_crit"], width=1, dash=(5, 3),
+                tags="eda_overlay",
+            )
+            canvas.create_line(
+                sx1, sy1, sx2, sy1, fill=t["layer_clk"], width=1, dash=(2, 3),
+                tags="eda_overlay",
+            )
+            canvas.create_line(
+                sx2, sy1, sx2, sy2, fill=t["layer_clk"], width=1, dash=(2, 3),
+                tags="eda_overlay",
+            )
+            for rx, ry in ((sx1, sy1), (sx2, sy2)):
+                canvas.create_line(rx - 6, ry, rx + 6, ry, fill=t["layer_crit"],
+                                   tags="eda_overlay")
+                canvas.create_line(rx, ry - 6, rx, ry + 6, fill=t["layer_crit"],
+                                   tags="eda_overlay")
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+            eucl = math.hypot(dx, dy)
+            manh = abs(dx) + abs(dy)
+            unit_lbl = "um" if state["mode"] == "layout" else "u"
+            phys_line = (
+                f"dX={dx:+.2f}{unit_lbl}  dY={dy:+.2f}{unit_lbl}  "
+                f"Dist={eucl:.2f}{unit_lbl}  Manh={manh:.2f}{unit_lbl}"
+            )
+            t1 = _lookup_pin_arrival_ps(p1[2]["id"]) if p1[2] else math.nan
+            t2 = _lookup_pin_arrival_ps(p2[2]["id"]) if p2[2] else math.nan
+            if math.isfinite(t1) and math.isfinite(t2):
+                dt_ps = t2 - t1
+                time_line = f"dT={dt_ps * 1e-3:+.4f} ns  ({dt_ps:+.1f} ps)  [pin-to-pin]"
+            elif state["mode"] == "layout":
+                # Informational rough RC estimate only when no timing pin is snapped
+                est_ps = manh * 0.15
+                time_line = f"dT_est~{est_ps * 1e-3:.4f} ns ({est_ps:.1f} ps) [snap pins for exact]"
+            else:
+                time_line = "dT: snap both ends to timing pins for exact ns/ps"
+            bx, by = (sx1 + sx2) * 0.5 + 10, (sy1 + sy2) * 0.5 - 30
+            box_w = max(280, len(phys_line) * 6.5, len(time_line) * 6.5)
+            canvas.create_rectangle(
+                bx, by, bx + box_w, by + 36, fill="#04120A",
+                outline=t["layer_clk"], width=1, tags="eda_overlay",
+            )
+            canvas.create_text(
+                bx + 6, by + 11, text=phys_line, fill=t["layer_label"],
+                font=f_mono_sm, anchor="w", tags="eda_overlay",
+            )
+            canvas.create_text(
+                bx + 6, by + 26, text=time_line, fill=t["layer_clk"],
+                font=f_mono_sm, anchor="w", tags="eda_overlay",
+            )
+
+    def _toggle_ruler() -> None:
+        if state["tool"] == "ruler":
+            state["ruler_p1"] = None
+            state["ruler_p2"] = None
+            state["ruler_pinned"] = False
+            _set_tool("select")
+        else:
+            state["ruler_p1"] = None
+            state["ruler_p2"] = None
+            state["ruler_pinned"] = False
+            _set_tool("ruler")
+
+    def _on_canvas_motion(evt: Any) -> None:
+        wx, wy = _s2w(evt.x, evt.y)
+        st_xy_var.set(f"XY {wx:.2f}, {wy:.2f}")
+        if state["tool"] == "ruler":
+            canvas.configure(cursor="crosshair")
+            snap = _snap_pin(evt.x, evt.y, max_px=14.0)
+            if snap is not None:
+                wx, wy = _s2w(snap["x"], snap["y"])
+            if state["ruler_p1"] is not None and not state["ruler_pinned"]:
+                state["ruler_p2"] = (wx, wy, snap)
+                _draw_hover_and_ruler()
+            return
+        if state["tool"] == "pan":
+            canvas.configure(cursor="fleur")
+            return
+        if state["tool"] == "zoom_box":
+            canvas.configure(cursor="plus")
+            return
+
+        hit = _hit_test(evt.x, evt.y)
+        if hit != state["hover"]:
+            state["hover"] = hit
+            if hit is None:
+                canvas.configure(cursor="left_ptr")
+                st_hint_var.set(
+                    "Hover pin/net/cell to highlight | Click to select | Ctrl+U ruler | F fit"
+                )
+            elif hit[0] == "pin":
+                p = hit[1]
+                canvas.configure(cursor="dotbox")
+                st_hint_var.set(
+                    f"PIN: {p['name']} ({p['dir']})  net={p['net_short'] or '(open)'}"
+                )
+            elif hit[0] == "net":
+                n = hit[1]
+                canvas.configure(cursor="diamond_cross")
+                st_hint_var.set(
+                    f"NET: {n['net_name']}  delay={rpc.fmt_time(n['delay_ps'])}  "
+                    f"({n['src_pin']} -> {n['dst_pin']})"
+                )
+            else:
+                obj = hit[1]
+                nd = obj.get("node")
+                canvas.configure(cursor="hand2")
+                if nd is not None:
+                    st_hint_var.set(
+                        f"CELL: {obj['name']}  ({nd['ref_name']}, "
+                        f"{nd.get('total_pin_count', 0)} pins)"
+                    )
+                else:
+                    st_hint_var.set(f"{hit[0].upper()}: {obj['name']}")
+            _draw_hover_and_ruler()
+
+    def _on_canvas_down(evt: Any) -> None:
+        _close_popups()
+        if state["tool"] == "ruler":
+            snap = _snap_pin(evt.x, evt.y, max_px=14.0)
+            wx, wy = _s2w(snap["x"], snap["y"]) if snap else _s2w(evt.x, evt.y)
+            if state["ruler_p1"] is None or state["ruler_pinned"]:
+                state["ruler_p1"] = (wx, wy, snap)
+                state["ruler_p2"] = (wx, wy, snap)
+                state["ruler_pinned"] = False
+            else:
+                state["ruler_p2"] = (wx, wy, snap)
+                state["ruler_pinned"] = True
+            _draw_hover_and_ruler()
+            return
+        if state["tool"] == "zoom_box":
+            state["zoom_box_start"] = (evt.x, evt.y)
+            return
+        if state["tool"] == "pan":
+            state["pan_last"] = (evt.x, evt.y)
+            return
+        hit = _hit_test(evt.x, evt.y)
+        if hit is not None:
+            hkind, hobj = hit
+            if hkind == "pin":
+                _inspect_object("pin", hobj["id"], hobj["name"])
+            elif hkind == "net":
+                _inspect_object("net", hobj["net_id"], hobj["net_name"])
+            else:
+                _inspect_object(hkind, hobj["id"], hobj["name"])
+            right_nb.select(tab_prop)
+            return
+        state["pan_last"] = (evt.x, evt.y)
+
+    def _on_canvas_drag(evt: Any) -> None:
+        if state["tool"] == "zoom_box" and state["zoom_box_start"] is not None:
+            x0, y0 = state["zoom_box_start"]
+            canvas.delete("zoom_box")
+            canvas.create_rectangle(
+                x0, y0, evt.x, evt.y, outline=t["layer_clk"],
+                width=1, dash=(4, 2), tags="zoom_box",
+            )
+            return
+        last = state["pan_last"]
+        if last is None:
+            return
+        dx, dy = evt.x - last[0], evt.y - last[1]
+        state["off_x"] += dx
+        state["off_y"] += dy
+        state["pan_last"] = (evt.x, evt.y)
+        redraw()
+
+    def _on_canvas_up(evt: Any) -> None:
+        if state["tool"] == "zoom_box" and state["zoom_box_start"] is not None:
+            x0, y0 = state["zoom_box_start"]
+            state["zoom_box_start"] = None
+            canvas.delete("zoom_box")
+            if abs(evt.x - x0) >= 8 and abs(evt.y - y0) >= 8:
+                wx0, wy0 = _s2w(min(x0, evt.x), min(y0, evt.y))
+                wx1, wy1 = _s2w(max(x0, evt.x), max(y0, evt.y))
+                cw = max(100, canvas.winfo_width())
+                ch = max(100, canvas.winfo_height())
+                bw = max(1.0, abs(wx1 - wx0))
+                bh = max(1.0, abs(wy1 - wy0))
+                state["scale"] = max(1e-4, min(1000.0, min(cw / bw, ch / bh) * 0.94))
+                cx, cy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
+                state["off_x"] = cw * 0.5 - cx * state["scale"]
+                state["off_y"] = (
+                    ch * 0.5 + cy * state["scale"]
+                    if state["y_up"]
+                    else ch * 0.5 - cy * state["scale"]
+                )
+                st_zoom_var.set(f"Zoom: {int(state['scale'] * 100)}%")
+                redraw()
+            _set_tool("select")
+            return
+        state["pan_last"] = None
+
+    def _on_canvas_wheel(evt: Any) -> None:
+        if getattr(evt, "num", None) == 4 or getattr(evt, "delta", 0) > 0:
+            zoom_by(1.15, (evt.x, evt.y))
+        elif getattr(evt, "num", None) == 5 or getattr(evt, "delta", 0) < 0:
+            zoom_by(0.87, (evt.x, evt.y))
+
+    paths_tv.bind("<<TreeviewSelect>>", _on_path_row)
+    drc_tv.bind("<<TreeviewSelect>>", _on_drc_row)
+    obj_tv.bind("<<TreeviewSelect>>", _on_obj_row)
+    obj_tv.bind("<Double-1>", _on_obj_dbl)
+    obj_combo.bind("<<ComboboxSelected>>", refresh_objects_table)
+    obj_filter_var.trace_add("write", refresh_objects_table)
+
+    def _on_canvas_cfg(evt: Any) -> None:
+        if (not state["did_initial_fit"]) and evt.width > 120 and evt.height > 120:
+            state["did_initial_fit"] = True
+            fit_view()
+        else:
+            redraw()
+    canvas.bind("<Configure>", _on_canvas_cfg)
+    canvas.bind("<Motion>", _on_canvas_motion)
+    canvas.bind("<ButtonPress-1>", _on_canvas_down)
+    canvas.bind("<B1-Motion>", _on_canvas_drag)
+    canvas.bind("<ButtonRelease-1>", _on_canvas_up)
+    canvas.bind("<ButtonPress-2>", lambda e: state.__setitem__("pan_last", (e.x, e.y)))
+    canvas.bind("<B2-Motion>", _on_canvas_drag)
+    canvas.bind("<ButtonRelease-2>", _on_canvas_up)
+    def _on_canvas_dblclick(evt: Any) -> None:
+        state["pan_last"] = None
+        if state["mode"] != "schematic":
+            return
+        pin = _snap_pin(evt.x, evt.y, max_px=12.0)
+        if pin is not None and pin["id"] != INVALID_ID:
+            _inspect_object("pin", pin["id"], pin["name"])
+            _expand_pin_cone(pin["id"], direction="auto", max_hops=1)
+            return
+        hit = _hit_test(evt.x, evt.y)
+        if hit is not None and hit[0] == "inst":
+            _inspect_object("inst", hit[1]["id"], hit[1]["name"])
+            st_hint_var.set(
+                f"Tip: double-click a pin dot on {hit[1]['name']} to expand fanin/fanout."
+            )
+
+    def _show_context_menu(evt: Any) -> None:
+        _close_popups()
+        hit = _hit_test(evt.x, evt.y)
+        if hit is not None:
+            hk, ho = hit
+            if hk == "pin":
+                _inspect_object("pin", ho["id"], ho["name"])
+            elif hk == "net":
+                _inspect_object("net", ho["net_id"], ho["net_name"])
+            elif ho["id"] != INVALID_ID:
+                _inspect_object(hk, ho["id"], ho["name"])
+
+        target_pin_id = INVALID_ID
+        target_name = ""
+        target_kind = ""
+        target_inst_id = INVALID_ID
+        target_net_name = ""
+        if hit is not None:
+            hk, ho = hit
+            target_kind = hk
+            if hk == "pin":
+                target_pin_id = ho["id"]
+                target_name = ho["name"]
+                target_net_name = ho.get("net_short", "")
+            elif hk == "net":
+                target_name = ho["net_name"]
+                target_net_name = ho["net_short"]
+            else:
+                target_name = ho["name"]
+                target_inst_id = ho["id"]
+                nd = ho.get("node")
+                if nd is not None:
+                    target_pin_id = (
+                        nd["in_pin_id"]
+                        if nd.get("in_pin_id", INVALID_ID) != INVALID_ID
+                        else nd.get("out_pin_id", INVALID_ID)
+                    )
+
+        def _remove_expanded() -> None:
+            if target_inst_id in state["extra_nodes"]:
+                state["extra_nodes"].pop(target_inst_id, None)
+                state["extra_edges"] = [
+                    e for e in state["extra_edges"]
+                    if e["src_key"] != target_inst_id and e["dst_key"] != target_inst_id
+                ]
+                redraw()
+
+        ff_sub: list[tuple[Any, ...]] = []
+        if target_pin_id != INVALID_ID:
+            ff_sub.extend([
+                ("cmd", "Expand Fanin (1 Level)",
+                 lambda p=target_pin_id: _expand_pin_cone(p, "in", 1), True),
+                ("cmd", "Expand Fanout (1 Level)",
+                 lambda p=target_pin_id: _expand_pin_cone(p, "out", 1), True),
+                ("cmd", "Expand Fanin (2 Levels)",
+                 lambda p=target_pin_id: _expand_pin_cone(p, "in", 2), True),
+                ("cmd", "Expand Fanout (2 Levels)",
+                 lambda p=target_pin_id: _expand_pin_cone(p, "out", 2), True),
+                ("cmd", "Expand Both (1 Level)",
+                 lambda p=target_pin_id: _expand_pin_cone(p, "both", 1), True),
+                ("sep",),
+            ])
+        if target_name:
+            ff_sub.extend([
+                ("cmd", "Trace Fanin Cone (Console)",
+                 lambda nm=target_name: (bottom_nb.select(tab_console),
+                                         exec_cmd(f"trace_cone_in -to {nm} -hops 3")), True),
+                ("cmd", "Trace Fanout Cone (Console)",
+                 lambda nm=target_name: (bottom_nb.select(tab_console),
+                                         exec_cmd(f"trace_cone_out -from {nm} -hops 3")), True),
+                ("cmd", "Trace Clock Tree (Console)",
+                 lambda nm=target_name: (bottom_nb.select(tab_console),
+                                         exec_cmd(f"trace_clk -pin {nm}")), True),
+            ])
+        else:
+            ff_sub.append(("cmd", "(Right-click a pin or cell)", lambda: None, False))
+
+        items: list[tuple[Any, ...]] = [
+            ("cmd", "Zoom Full (Fit)          F", fit_view, True),
+            ("cmd", "Zoom In Tool             +", lambda: zoom_by(1.25), True),
+            ("cmd", "Zoom Out Tool            -", lambda: zoom_by(0.8), True),
+            ("cmd", "Box Zoom Tool            Z", lambda: _set_tool("zoom_box"), True),
+            ("cmd", "Pan Tool                 H", lambda: _set_tool("pan"), True),
+            ("cmd", "Ruler (Phys + Timing)  Ctrl+U", _toggle_ruler, True),
+            ("sep",),
+            ("sub", "Fanin / Fanout", ff_sub),
+            ("cmd", "Remove From Schematic   Del", _remove_expanded,
+             target_inst_id in state["extra_nodes"]),
+            ("cmd", "Show Power / Leakage",
+             lambda nm=target_name: (bottom_nb.select(tab_console), exec_cmd(f"show_inst {nm}")),
+             target_kind == "inst" and target_inst_id != INVALID_ID),
+            ("sep",),
+            ("sub", "Collapse", [
+                ("cmd", "Collapse Expanded Cone", lambda: (_clear_expanded_cone(), redraw()), True),
+                ("cmd", "Clear Ruler", lambda: (
+                    state.__setitem__("ruler_p1", None),
+                    state.__setitem__("ruler_p2", None),
+                    state.__setitem__("ruler_pinned", False),
+                    _draw_hover_and_ruler(),
+                ), True),
+                ("cmd", "Clear Selection   Esc", _esc_action, True),
+            ]),
+            ("sub", "Markers", [
+                ("check", "Background Grid (G)", state["layers"]["grid"], _sync_grid_label),
+                ("check", "Labels (L)", state["layers"]["labels"], redraw),
+                ("check", "Delays (D)", state["layers"]["delays"], redraw),
+                ("check", "Net Names (N)", state["show_nets"], redraw),
+                ("check", "Critical Path", state["layers"]["crit_path"], redraw),
+                ("check", "DRC Markers", state["layers"]["drc"], redraw),
+            ]),
+            ("sub", "Show Hierarchy", [
+                ("cmd", "Instance Hierarchy", lambda nm=target_name: console_write(
+                    "HIER: " + " / ".join(nm.split("/")), "meta"
+                ), bool(target_name)),
+                ("cmd", "Show Connected Net", lambda nn=target_net_name: (
+                    bottom_nb.select(tab_console), exec_cmd(f"show_net *{nn}*")
+                ), bool(target_net_name)),
+            ]),
+            ("cmd", "Cross-Probe to Layout", lambda: _switch_mode("layout"), True),
+            ("sub", "ECO", [
+                ("cmd", "Check DRC (eval_drc)",
+                 lambda: (bottom_nb.select(tab_console), exec_cmd("eval_drc")), True),
+                ("cmd", "Report Timing Through Pin",
+                 lambda nm=target_name: (bottom_nb.select(tab_console),
+                                         exec_cmd(f"report_timing -through {nm} -max_paths 3")),
+                 bool(target_name)),
+                ("sep",),
+                ("cmd", "Size / Swap Cell (P3: op_swap)",
+                 lambda: (bottom_nb.select(tab_console), exec_cmd("man op_swap")), True),
+                ("cmd", "Insert Buffer (P3: op_buf_add)",
+                 lambda: (bottom_nb.select(tab_console), exec_cmd("man op_buf_add")), True),
+                ("cmd", "Fix DRC (P4: close_drc)",
+                 lambda: (bottom_nb.select(tab_console), exec_cmd("man close_drc")), True),
+                ("cmd", "Fix Setup (P4: close_late)",
+                 lambda: (bottom_nb.select(tab_console), exec_cmd("man close_late")), True),
+                ("cmd", "Fix Hold (P4: close_early)",
+                 lambda: (bottom_nb.select(tab_console), exec_cmd("man close_early")), True),
+            ]),
+            ("sep",),
+            ("cmd", "Export Path Report",
+             lambda: (bottom_nb.select(tab_console), exec_cmd("report_timing -max_paths 1")), True),
+            ("cmd", "Copy Object Name",
+             lambda nm=target_name: (
+                 root.clipboard_clear(), root.clipboard_append(nm),
+                 st_hint_var.set(f"Copied: {nm}"),
+             ), bool(target_name)),
+            ("cmd", "Properties", lambda: right_nb.select(tab_prop), hit is not None),
+        ]
+        rx = canvas.winfo_rootx() - root.winfo_rootx() + evt.x
+        ry = canvas.winfo_rooty() - root.winfo_rooty() + evt.y
+        _open_inwindow_menu(items, rx, ry, level=0)
+
+    canvas.bind("<Double-Button-1>", _on_canvas_dblclick)
+    canvas.bind("<ButtonPress-3>", _show_context_menu)
+    canvas.bind("<Button-4>", _on_canvas_wheel)
+    canvas.bind("<Button-5>", _on_canvas_wheel)
+    canvas.bind("<MouseWheel>", _on_canvas_wheel)
+
+    def _in_text_input() -> bool:
+        w = root.focus_get()
+        return isinstance(w, (tk.Entry, ttk.Entry, tk.Text, tk.Spinbox))
+
+    def _step_path(delta: int) -> None:
+        if not state["paths"]:
+            return
+        state["path_idx"] = max(0, min(len(state["paths"]) - 1, state["path_idx"] + delta))
+        path_num_var.set(str(state["path_idx"] + 1))
+        _clear_expanded_cone()
+        _populate_stages()
+        fit_view()
+
+    def _esc_action() -> None:
+        _close_popups()
+        state["ruler_p1"] = None
+        state["ruler_p2"] = None
+        state["ruler_pinned"] = False
+        _set_tool("select")
+        _clear_selection()
+
+    root.bind("<Key-f>", lambda _e: None if _in_text_input() else fit_view())
+    root.bind("<Key-F>", lambda _e: None if _in_text_input() else fit_view())
+    root.bind("<Key-g>", lambda _e: None if _in_text_input() else _toggle_grid())
+    root.bind("<Key-G>", lambda _e: None if _in_text_input() else _toggle_grid())
+    root.bind("<Key-s>", lambda _e: None if _in_text_input() else _set_tool("select"))
+    root.bind("<Key-h>", lambda _e: None if _in_text_input() else _set_tool("pan"))
+    root.bind("<Key-z>", lambda _e: None if _in_text_input() else _set_tool("zoom_box"))
+    root.bind("<Key-l>", lambda _e: None if _in_text_input() else (
+        state["show_labels"].set(not state["show_labels"].get()), redraw()
+    ))
+    root.bind("<Key-d>", lambda _e: None if _in_text_input() else (
+        state["show_delays"].set(not state["show_delays"].get()), redraw()
+    ))
+    root.bind("<Key-n>", lambda _e: None if _in_text_input() else (
+        state["show_nets"].set(not state["show_nets"].get()), redraw()
+    ))
+    root.bind("<plus>", lambda _e: None if _in_text_input() else zoom_by(1.2))
+    root.bind("<equal>", lambda _e: None if _in_text_input() else zoom_by(1.2))
+    root.bind("<minus>", lambda _e: None if _in_text_input() else zoom_by(0.83))
+    root.bind("<bracketleft>", lambda _e: None if _in_text_input() else _step_path(-1))
+    root.bind("<bracketright>", lambda _e: None if _in_text_input() else _step_path(1))
+    root.bind("<Key-1>", lambda _e: None if _in_text_input() else _switch_mode("schematic"))
+    root.bind("<Key-2>", lambda _e: None if _in_text_input() else _switch_mode("layout"))
+    root.bind("<Key-3>", lambda _e: None if _in_text_input() else _switch_mode("histogram"))
+    root.bind("<Control-u>", lambda _e: _toggle_ruler())
+    root.bind("<Control-U>", lambda _e: _toggle_ruler())
+    root.bind("<F5>", lambda _e: refresh_all(refit=False))
+    root.bind("<Escape>", lambda _e: _esc_action())
+    root.bind("<Control-l>", lambda _e: cmd_entry.focus_set())
+
+    # Initial population
+    _refresh_manual_list()
+    if cmd_docs:
+        man_list.selection_set(0)
+        _on_manual_sel()
+    console_write(
+        f"Open_Timing_ECO {__version__} ({__architecture_id__} {__architecture_version__}) — "
+        f"standalone desktop GUI ready ({len(cmd_docs)} commands).",
+        "meta",
+    )
+    def _close_gui() -> None:
+        _close_popups()
+        rpc.bye()
+        root.destroy()
+
+    def _poll_ipc() -> None:
+        try:
+            events = rpc.poll_events()
+        except (OSError, ShellError):
+            root.destroy()
+            return
+        for evt in events:
+            ev = evt.get("event")
+            if ev == "stop":
+                root.destroy()
+                return
+            if ev == "refresh":
+                refresh_all(refit=bool(evt.get("refit", True)))
+            elif ev == "focus":
+                root.deiconify()
+                root.lift()
+                root.focus_force()
+        root.after(100, _poll_ipc)
+
+    root.protocol("WM_DELETE_WINDOW", _close_gui)
+    refresh_all(refit=False)
+    root.after(80, fit_view)
+    root.after(100, _poll_ipc)
+    print("READY", flush=True)
+    try:
+        root.mainloop()
+    finally:
+        icons.clear()
+        state["layers"].clear()
+        state["mask_layer_vars"].clear()
+        state.pop("show_labels", None)
+        state.pop("show_delays", None)
+        state.pop("show_nets", None)
+    return 0
+
+
+def _stop_gui_handle(s: ShellSession) -> str:
+    handle = s._gui_handle
+    if handle is None:
+        return "Open_Timing_ECO GUI is not running."
+    was_running = handle.proc.poll() is None
+    handle.notify_queue.put({"event": "stop"})
+    if was_running:
+        try:
+            handle.proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            handle.proc.terminate()
+            try:
+                handle.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                handle.proc.kill()
+                handle.proc.wait(timeout=1.0)
+    handle.stop_event.set()
+    try:
+        handle.server_sock.close()
+    except OSError:
+        handle.stop_event.set()
+    handle.server_thread.join(timeout=1.5)
+    for pipe in (handle.proc.stdout, handle.proc.stderr):
+        if pipe is not None:
+            pipe.close()
+    handle.sock_dir.cleanup()
+    s._gui_handle = None
+    return "Open_Timing_ECO GUI closed." if was_running else "Open_Timing_ECO GUI is not running."
+
+
+def _h_run_gui(s: ShellSession, a: ParsedArgs) -> str:
+    mode = str(a.get("-mode", "schematic"))
+    bound = str(a.get("-bound", "late"))
+    show_grid = bool(a.flag("-grid")) and not a.flag("-no_grid")
+    geometry = str(a.get("-geometry", "1440x860"))
+    title = str(a.get("-title", ""))
+
+    # Reap stale handle if user closed the window manually via [X].
+    existing = s._gui_handle
+    if existing is not None:
+        if existing.is_alive():
+            existing.notify_queue.put({"event": "focus"})
+            return "Open_Timing_ECO GUI is already running. Use 'stop_gui' to close it."
+        _stop_gui_handle(s)
+
+    # Check tkinter availability WITHOUT loading libtk/libx11 into ote_shell!
+    tk_stub = sys.modules.get("tkinter", ...)
+    if tk_stub is None or importlib.util.find_spec("tkinter") is None:
+        raise ShellError("E_GUI_UNAVAILABLE", _gui_missing_tk_message())
+    if (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    ):
+        raise ShellError(
+            "E_GUI_DISPLAY",
+            "No graphical display found (DISPLAY and WAYLAND_DISPLAY are unset).",
+        )
+
+    sock_dir = tempfile.TemporaryDirectory(prefix="ote_gui_")
+    sock_path = os.path.join(sock_dir.name, "gui.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(8)
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ)
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{prev_pp}" if prev_pp else repo_root
+
+    cmd = [
+        sys.executable, "-m", "openeco.cli.main",
+        "--gui-worker", sock_path,
+        "--gui-mode", mode,
+        "--gui-bound", bound,
+        "--gui-geometry", geometry,
+    ]
+    if show_grid:
+        cmd.append("--gui-grid")
+    else:
+        cmd.append("--gui-no-grid")
+    if title:
+        cmd.extend(["--gui-title", title])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    handle = _GuiHandle(
+        proc=proc,
+        sock_dir=sock_dir,
+        sock_path=sock_path,
+        server_sock=srv,
+        server_thread=threading.Thread(target=lambda: None, daemon=True),
+        notify_queue=queue.Queue(),
+    )
+    srv_thread = threading.Thread(
+        target=_serve_gui_rpc, args=(s, handle), name="ote-gui-ipc", daemon=True
+    )
+    handle.server_thread = srv_thread
+    s._gui_handle = handle
+    srv_thread.start()
+
+    ready_line = ""
+    if proc.stdout is not None:
+        ready_line = proc.stdout.readline().strip()
+    if ready_line != "READY":
+        err_txt = proc.stderr.read().strip() if proc.stderr is not None else ""
+        _stop_gui_handle(s)
+        raise ShellError(
+            "E_GUI_UNAVAILABLE" if "python3-tk" in err_txt else "E_GUI_RUNTIME",
+            err_txt or f"GUI worker exited unexpectedly (stdout={ready_line!r}).",
+        )
+
+    if a.flag("-block"):
+        proc.wait()
+        _stop_gui_handle(s)
+        return "Open_Timing_ECO GUI closed."
+
+    return (
+        "Open_Timing_ECO GUI launched in isolated process "
+        "(terminal remains interactive; type 'stop_gui' to close)."
+    )
+
+
+def _h_stop_gui(s: ShellSession, _a: ParsedArgs) -> str:
+    return _stop_gui_handle(s)
+
+
+# ---------------------------------------------------------------------------
+# Complete 217-Command Registry Builder
 # ---------------------------------------------------------------------------
 
 
 def build_registry() -> dict[str, CommandSpec]:
-    """Construct the exact 212-command original OpenECO nomenclature registry."""
+    """Construct the exact 217-command OpenECO shell registry."""
     specs: list[CommandSpec] = []
 
     def add(
@@ -3042,12 +9624,47 @@ def build_registry() -> dict[str, CommandSpec]:
          _sw("-format", "choice", "Output format.", default="md", choices=("md", "txt"))],
         examples=["doc_export -dir docs/cli -format md"],
         handler=_h_doc_export, arg_complete="file")
-    add("shell_help", "shell", "P0", "shell_help [-all] [pattern]",
-        "Display command categories or summaries matching a glob pattern.",
-        [_sw("-all", "flag", "Print one line per command.")],
-        positionals=["pattern — optional glob pattern"],
-        examples=["shell_help", "shell_help show_*"],
+    add("shell_help", "shell", "P0",
+        "shell_help [-all] [-live] [-phase P] [-section CAT] [pattern]",
+        "Display command categories or search commands matching a wildcard keyword pattern. "
+        "Matches exact glob patterns against command names and also searches descriptions, "
+        "categories, and switch help when -desc is supplied.",
+        [_sw("-all", "flag", "Print one line per command."),
+         _sw("-live", "flag", "Show only currently implemented commands."),
+         _sw("-desc", "flag", "Also search command descriptions and categories."),
+         _sw("-phase", "choice", "Filter by phase tag.",
+             choices=("P0", "P1", "P2", "P3", "P4", "P5", "P6")),
+         _sw("-section", "str", "Filter by category substring.", metavar="CAT")],
+        positionals=["pattern — optional glob/keyword pattern (e.g. *nets*, show_*, *path*)"],
+        examples=["shell_help", "shell_help *nets*", "shell_help show_*", "shell_help -live"],
+        see_also=["help", "man", "doc_find"],
         handler=_h_shell_help, arg_complete="cmd")
+    add("help", "shell", "P0",
+        "help [-all] [-live] [-desc] [-phase P] [-section CAT] [pattern]",
+        "Search Open_Timing_ECO command names by glob pattern (e.g. help *nets*). "
+        "Filters strictly on command names with plural/singular fallback when exact glob has "
+        "no hits; pass -desc to also search command descriptions and categories. "
+        "Given an exact command name, prints a compact synopsis, switch list, and 'man' pointer.",
+        [_sw("-all", "flag", "Print one line per command."),
+         _sw("-live", "flag", "Show only currently implemented commands."),
+         _sw("-desc", "flag", "Also search command descriptions and categories."),
+         _sw("-phase", "choice", "Filter by phase tag.",
+             choices=("P0", "P1", "P2", "P3", "P4", "P5", "P6")),
+         _sw("-section", "str", "Filter by category substring.", metavar="CAT")],
+        positionals=["pattern — command name or wildcard keyword (e.g. *nets*, *timing*)"],
+        examples=["help", "help *nets*", "help *path*", "help report_timing", "help -live"],
+        see_also=["man", "doc_find", "shell_help"],
+        handler=_h_shell_help, arg_complete="cmd")
+    add("man", "shell", "P0", "man [-section CAT] [-json] <command>",
+        "Display the full formatted manual page for any Open_Timing_ECO command including "
+        "description, typed switches, positional arguments, engineering use cases, examples, "
+        "diagnostics, and related commands.",
+        [_sw("-section", "str", "Limit lookup to a command category.", metavar="CAT"),
+         _sw("-json", "flag", "Emit structured JSON manual data.")],
+        positionals=["command — exact command name (Tab completes all 217 commands)"],
+        examples=["man report_timing", "man run_gui", "man stop_gui", "man help"],
+        see_also=["help", "doc_page", "doc_find", "doc_index"],
+        handler=_h_doc_page, arg_complete="cmd")
     add("shell_ver", "shell", "P0", "shell_ver [-json]",
         "Print OpenECO version, architecture baseline ID, and command count.",
         [_sw("-json", "flag", "Emit JSON object.")],
@@ -3184,6 +9801,13 @@ def build_registry() -> dict[str, CommandSpec]:
              repeatable=True, metavar="PAT")],
         examples=["load_floorplan -spare_glob *SPARE* chip.def"],
         handler=_h_load_floorplan, arg_complete="file")
+    add("load_gds", "io", "P1", "load_gds [-max_shapes N] <file.gds>",
+        "Parse a GDSII binary layout stream for viewing in the Open_Timing_ECO Layout canvas "
+        "and populating mask layers in the View Settings Layers tab.",
+        [_sw("-max_shapes", "int", "Maximum polygons/paths kept for display.", default=20000)],
+        examples=["load_gds /home/yash/proj/example_sky130.gds"],
+        see_also=["load_tech_geom", "load_floorplan", "run_gui"],
+        handler=_h_load_gds, arg_complete="file")
     add("bind_design", "io", "P1", "bind_design [-area_tol_pct PCT] [top_module]",
         "Cross-link Netlist, Lib, Parasitic, Physical stores and MIM groups.",
         [_sw("-area_tol_pct", "float", "Liberty vs LEF area warning tolerance %.", default=1.0)],
@@ -3520,6 +10144,55 @@ def build_registry() -> dict[str, CommandSpec]:
         _sw("-with_net", "flag", "Include net names."),
         _sw("-json", "flag", "Emit JSON array."),
     )
+    add("report_timing", "timing", "P2",
+        "report_timing [-delay_type max|min] [-max_paths N] [-nworst N] "
+        "[-from PINS] [-to PINS] [-through PINS] [-group CLK] "
+        "[-path_type full|short|summary|end] [-slack_lesser_than VAL] "
+        "[-slack_greater_than VAL] [-significant_digits N] "
+        "[-input_pins] [-transition_time] [-capacitance] [-nets] [-derate] "
+        "[-crosstalk_delta] [-sort_by slack|group] [-nosplit] [-unique_pins] [-json]",
+        "Print a classic industry-standard tabular static timing analysis (STA) path report "
+        "computed directly from OpenECO-DB and TimingGraphState. Shows Startpoint, Endpoint, "
+        "Path Group, Path Type, stage-by-stage Pin/Cap/Trans/Fanout/Incr/Path rows with r/f "
+        "edges, clock launch/capture edges, CRPR, uncertainty, library setup/hold time, "
+        "data arrival/required time, and MET/VIOLATED slack.",
+        [_sw("-delay_type", "choice", "Select setup/late ('max') or hold/early ('min') checks.",
+             default="max", choices=("max", "min")),
+         _sw("-max_paths", "int", "Maximum total paths to report.", default=1, metavar="N"),
+         _sw("-nworst", "int", "Maximum paths reported per unique endpoint.",
+             default=1, metavar="N"),
+         _sw("-from", "obj", "Filter startpoint pin/inst glob or bag.", metavar="PINS"),
+         _sw("-to", "obj", "Filter endpoint pin/inst glob or bag.", metavar="PINS"),
+         _sw("-through", "obj", "Require path to traverse matching pin/inst.", metavar="PINS"),
+         _sw("-group", "str", "Filter by clock path group name (supports globs).", metavar="CLK"),
+         _sw("-path_type", "choice", "Report detail level.", default="full",
+             choices=("full", "short", "summary", "end")),
+         _sw("-slack_lesser_than", "float", "Keep only paths with slack < VAL (display units).",
+             metavar="VAL"),
+         _sw("-slack_greater_than", "float", "Keep only paths with slack > VAL (display units).",
+             metavar="VAL"),
+         _sw("-significant_digits", "int", "Decimal digits printed for timing values.",
+             metavar="N"),
+         _sw("-input_pins", "flag", "Include intermediate input pins in stage table."),
+         _sw("-transition_time", "flag", "Show transition/slew column."),
+         _sw("-capacitance", "flag", "Show receiver capacitance and fanout columns."),
+         _sw("-nets", "flag", "Print net name rows between driving and sink pins."),
+         _sw("-derate", "flag", "Reserved: annotate OCV derate factor (Phase 4+)."),
+         _sw("-crosstalk_delta", "flag", "Reserved: annotate SI delta delay (Phase 6)."),
+         _sw("-sort_by", "choice", "Sort paths by worst slack or path group.",
+             default="slack", choices=("slack", "group")),
+         _sw("-nosplit", "flag", "Do not truncate long hierarchical pin names."),
+         _sw("-unique_pins", "flag", "Reserved: report unique pin transitions."),
+         _sw("-json", "flag", "Emit structured JSON timing report.")],
+        examples=[
+            "report_timing",
+            "report_timing -delay_type max -max_paths 5 -capacitance -transition_time",
+            "report_timing -delay_type min -slack_lesser_than 0.0 -max_paths 10",
+            "report_timing -path_type end -max_paths 20 -sort_by group",
+            "report_timing -nets -nosplit -significant_digits 4",
+        ],
+        see_also=["show_paths", "show_summary", "eval_timing", "man"],
+        handler=_h_report_timing, arg_complete="pin")
     add("show_paths", "timing", "P2",
         "show_paths [-bound late|early] [-limit N] [-to PIN] [-with_pins] [-json]",
         "Display worst timing paths with optional stage-by-stage breakdown.",
@@ -3983,6 +10656,37 @@ def build_registry() -> dict[str, CommandSpec]:
     add("save_diag_bundle", "audit", "P3", "save_diag_bundle <dir>",
         "Export JSON diagnostics, summary, and topology hash for triage.",
         examples=["save_diag_bundle triage_dir"])
+    add("run_gui", "shell", "P0",
+        "run_gui [-mode schematic|layout|histogram] [-bound late|early] "
+        "[-no_grid] [-geometry WxH] [-title STR] [-block]",
+        "Launch the standalone native Open_Timing_ECO desktop EDA workbench "
+        "(green/white/black CAD theme, zero browser required) in a non-blocking "
+        "background thread so the terminal prompt remains live and typable. "
+        "Close the window with 'stop_gui' or the window close button. "
+        "Requires Python tkinter (on Ubuntu/WSL2: sudo apt install -y python3-tk).",
+        [_sw("-mode", "choice", "Initial CAD canvas view.",
+             choices=("schematic", "layout", "histogram"), default="schematic"),
+         _sw("-bound", "choice", "Initial timing check bound.",
+             choices=("late", "early"), default="late"),
+         _sw("-grid", "flag", "Start with the black canvas background grid visible (default OFF)."),
+         _sw("-no_grid", "flag", "Keep background grid hidden (default)."),
+         _sw("-geometry", "str", "Initial desktop window size (WxH).", default="1440x860"),
+         _sw("-title", "str", "Optional custom desktop window title.", default=""),
+         _sw("-block", "flag", "Block the terminal until the GUI window is closed.")],
+        examples=[
+            "run_gui",
+            "run_gui -mode layout",
+            "run_gui -mode histogram -bound early -no_grid",
+            "run_gui -geometry 1600x920",
+        ],
+        see_also=["stop_gui", "help", "man", "report_timing"],
+        handler=_h_run_gui)
+    add("stop_gui", "shell", "P0", "stop_gui",
+        "Gracefully close the running Open_Timing_ECO standalone desktop GUI window "
+        "and join its UI thread without exiting the terminal shell session.",
+        examples=["stop_gui"],
+        see_also=["run_gui", "shell_exit", "man"],
+        handler=_h_stop_gui)
 
     registry: dict[str, CommandSpec] = {}
     for sp in specs:
@@ -4071,13 +10775,21 @@ class OpenEcoCompleter:
 
         # First token (command position)
         if not tokens or (len(tokens) == 1 and not seg.endswith(" ")):
-            pool = sorted(set(self.session.registry) | set(self.session.aliases))
+            os_builtins = (
+                "ls", "cd", "pwd", "clear", "cat", "grep", "head", "tail",
+                "find", "wc", "mkdir", "cp", "mv", "rm", "touch", "less", "which",
+            )
+            pool = sorted(set(self.session.registry) | set(self.session.aliases) | set(os_builtins))
             return [c for c in pool if c.startswith(text)]
 
         cmd_name = tokens[0]
         cmd_name = self.session.aliases.get(cmd_name, cmd_name).split()[0]
         spec = self.session.registry.get(cmd_name)
         if spec is None:
+            # Complete filesystem paths for Linux commands (e.g. `ls ../pro<Tab>`, `cd ../<Tab>`).
+            raw_cmd = cmd_name[1:] if cmd_name.startswith("!") else cmd_name
+            if raw_cmd in ("cd", "pwd", "clear") or shutil.which(raw_cmd) is not None:
+                return self._complete_paths(text)
             return []
 
         # Switch completion when typing `-...`
@@ -4145,9 +10857,9 @@ def run_repl(session: ShellSession | None = None) -> int:
         readline.read_history_file(str(HISTORY_FILE))
 
     print(
-        f"OpenECO {__version__} ({__architecture_id__} {__architecture_version__})\n"
-        f"{len(sess.registry)} commands ready. Type 'shell_help', 'doc_page <cmd>', "
-        "or press Tab to complete."
+        f"Open_Timing_ECO {__version__} ({__architecture_id__} {__architecture_version__})\n"
+        f"{len(sess.registry)} commands ready. Type 'help *nets*', 'man <cmd>', "
+        "'run_gui', 'stop_gui', or press Tab to complete."
     )
 
     buffer = ""
@@ -4173,14 +10885,31 @@ def run_repl(session: ShellSession | None = None) -> int:
             continue
         sess.history.append(stmt)
         try:
-            res = sess.eval_script(stmt)
+            head = stmt.split()[0]
+            if head in ("run_gui", "stop_gui"):
+                res = sess.eval_script(stmt)
+            else:
+                with sess._lock:
+                    res = sess.eval_script(stmt)
             if res is not None and res != "":
-                print(res)
+                if res == "__OTE_CLEAR__":
+                    print("\033[2J\033[H", end="", flush=True)
+                else:
+                    print(res)
+            gui_h = sess._gui_handle
+            if (
+                gui_h is not None
+                and gui_h.is_alive()
+                and any(head.startswith(p) for p in _GUI_MUTATING_PREFIXES)
+            ):
+                gui_h.notify_queue.put({"event": "refresh", "refit": True})
         except ShellError as exc:
             print(str(exc), file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 — fail-loud interactive shell boundary
             print(f"[E_SHELL_RUNTIME] {type(exc).__name__}: {exc}", file=sys.stderr)
 
+    if sess._gui_handle is not None:
+        _stop_gui_handle(sess)
     readline.set_history_length(1000)
     readline.write_history_file(str(HISTORY_FILE))
     return sess.exit_code
@@ -4203,6 +10932,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"openeco {__version__}")
     parser.add_argument("-f", "--script", default=None, help="Execute command script and exit.")
     parser.add_argument("-c", "--command", default=None, help="Execute inline command string.")
+    parser.add_argument("--gui-worker", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--gui-mode", default="schematic", help=argparse.SUPPRESS)
+    parser.add_argument("--gui-bound", default="late", help=argparse.SUPPRESS)
+    parser.add_argument("--gui-geometry", default="1440x860", help=argparse.SUPPRESS)
+    parser.add_argument("--gui-grid", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gui-no-grid", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gui-title", default="", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command_sub")
     subparsers.add_parser("shell", help="Launch interactive open_timing_eco_shell> REPL.")
     for cmd, help_text in (
@@ -4221,6 +10957,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Entrypoint for the `openeco` CLI and `open_timing_eco_shell>` REPL."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.gui_worker:
+        return _launch_desktop_gui(
+            str(args.gui_worker),
+            mode=str(args.gui_mode),
+            bound=str(args.gui_bound),
+            show_grid=bool(args.gui_grid) and not bool(args.gui_no_grid),
+            geometry=str(args.gui_geometry),
+            title=str(args.gui_title),
+        )
     if args.script is not None or args.command is not None:
         sess = ShellSession(registry=build_registry())
         if args.script is not None:
@@ -4242,6 +10987,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "EDA_LAYER_SPECS",
+    "EDA_THEME",
     "PROMPT",
     "CommandSpec",
     "ObjBag",
@@ -4256,3 +11003,6 @@ __all__ = [
     "parse_command_args",
     "run_repl",
 ]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

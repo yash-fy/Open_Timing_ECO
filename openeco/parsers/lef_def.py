@@ -117,6 +117,7 @@ def parse_lef(paths: str | Path | Sequence[str | Path], db: DesignDB) -> LefStat
         cur_sym = 0
         cur_obs: list[float] = []
         in_obs = False
+        in_propdefs = False
 
         for raw_line in path.read_text(encoding="utf-8", errors="strict").splitlines():
             line = _strip_hash_comment(raw_line).strip()
@@ -125,8 +126,15 @@ def parse_lef(paths: str | Path | Sequence[str | Path], db: DesignDB) -> LefStat
             parts = line.replace(";", " ; ").split()
             head = parts[0].upper()
 
+            if in_propdefs:
+                if head == "END" and len(parts) >= 2 and parts[1].upper() == "PROPERTYDEFINITIONS":
+                    in_propdefs = False
+                continue
+
             if cur_macro is None:
-                if head == "DATABASE" and len(parts) >= 3 and parts[1].upper() == "MICRONS":
+                if head == "PROPERTYDEFINITIONS":
+                    in_propdefs = True
+                elif head == "DATABASE" and len(parts) >= 3 and parts[1].upper() == "MICRONS":
                     phy.dbu_per_micron = float(parts[2])
                 elif head == "SITE" and len(parts) >= 2:
                     stats.sites += 1
@@ -461,6 +469,14 @@ def parse_def(
     phy.row_occ_csr = CSRList.from_rows(
         [arr.tolist() for arr in row_occ_arrays], dtype=np.uint64
     )
+    # If DEF rows specified STEP sx 0 without LEF macro heights, infer row height from row pitch.
+    if stats.rows >= 2 and not macro_dims:
+        ys_sorted = sorted({round(float(phy.row_y[i]), 6) for i in range(phy.num_rows)})
+        if len(ys_sorted) >= 2:
+            pitch = min(ys_sorted[i + 1] - ys_sorted[i] for i in range(len(ys_sorted) - 1))
+            if pitch > 0.0:
+                for i in range(phy.num_rows):
+                    phy.row_site_h[i] = pitch
     _build_spatial_grid(db)
     return stats
 
