@@ -263,6 +263,37 @@ class _SdcInterpreter:
                 cname = db.strings.lookup(int(db.constraints.clk_name_str[cid]))
                 self.clk_name_to_id[cname] = cid
 
+        # Pre-index verbatim names for O(1) exact get_ports/pins/nets/cells queries.
+        s = db.strings
+        nl = db.netlist
+        lib = db.lib
+        self._port_ids: list[int] = []
+        self._port_by_name: dict[str, int] = {}
+        self._pin_by_name: dict[str, int] = {}
+        for pid in range(nl.num_pins):
+            if int(nl.pin_alive[pid]) == 0:
+                continue
+            pname = s.lookup(int(nl.pin_name_str[pid]))
+            self._pin_by_name[pname] = pid
+            if int(nl.pin_flags[pid]) & int(PinFlags.PORT):
+                self._port_ids.append(pid)
+                self._port_by_name[pname] = pid
+        self._net_by_name: dict[str, int] = {
+            s.lookup(int(nl.net_name_str[nid])): nid
+            for nid in range(nl.num_nets)
+            if int(nl.net_alive[nid]) == 1
+        }
+        self._inst_by_name: dict[str, int] = {
+            s.lookup(int(nl.inst_name_str[iid])): iid
+            for iid in range(nl.num_insts)
+            if int(nl.inst_alive[iid]) == 1
+        }
+        self._lib_cell_by_name: dict[str, int] = {
+            s.lookup(int(lib.cell_name_str[cid])): cid
+            for cid in range(lib.num_cells)
+            if int(lib.cell_alive[cid]) == 1
+        }
+
         # Ensure per-pin/per-net/per-cell constraint arrays match DB sizes.
         if len(db.constraints.case_val) < db.netlist.num_pins:
             db.constraints.case_val.resize(db.netlist.num_pins, CaseVal.UNSET)
@@ -683,14 +714,19 @@ class _SdcInterpreter:
 
     def _sdc_get_ports(self, args: list[Any]) -> SdcCollection:
         patterns, use_re, nocase, _ = self._parse_query_args(args)
+        if not use_re and not nocase and patterns and all(
+            "*" not in p and "?" not in p for p in patterns
+        ):
+            return SdcCollection(
+                "port",
+                tuple(self._port_by_name[p] for p in patterns if p in self._port_by_name),
+            )
         s = self.db.strings
         nl = self.db.netlist
         ids = [
             pid
-            for pid in range(nl.num_pins)
-            if int(nl.pin_alive[pid]) == 1
-            and (int(nl.pin_flags[pid]) & int(PinFlags.PORT))
-            and self._match_patterns(
+            for pid in self._port_ids
+            if self._match_patterns(
                 s.lookup(int(nl.pin_name_str[pid])), patterns, use_regexp=use_re, nocase=nocase
             )
         ]
@@ -698,6 +734,13 @@ class _SdcInterpreter:
 
     def _sdc_get_pins(self, args: list[Any]) -> SdcCollection:
         patterns, use_re, nocase, _ = self._parse_query_args(args)
+        if not use_re and not nocase and patterns and all(
+            "*" not in p and "?" not in p for p in patterns
+        ):
+            return SdcCollection(
+                "pin",
+                tuple(self._pin_by_name[p] for p in patterns if p in self._pin_by_name),
+            )
         s = self.db.strings
         nl = self.db.netlist
         ids = [
@@ -712,6 +755,13 @@ class _SdcInterpreter:
 
     def _sdc_get_nets(self, args: list[Any]) -> SdcCollection:
         patterns, use_re, nocase, _ = self._parse_query_args(args)
+        if not use_re and not nocase and patterns and all(
+            "*" not in p and "?" not in p for p in patterns
+        ):
+            return SdcCollection(
+                "net",
+                tuple(self._net_by_name[p] for p in patterns if p in self._net_by_name),
+            )
         s = self.db.strings
         nl = self.db.netlist
         ids = [
@@ -726,6 +776,13 @@ class _SdcInterpreter:
 
     def _sdc_get_cells(self, args: list[Any]) -> SdcCollection:
         patterns, use_re, nocase, _ = self._parse_query_args(args)
+        if not use_re and not nocase and patterns and all(
+            "*" not in p and "?" not in p for p in patterns
+        ):
+            return SdcCollection(
+                "cell",
+                tuple(self._inst_by_name[p] for p in patterns if p in self._inst_by_name),
+            )
         s = self.db.strings
         nl = self.db.netlist
         ids = [
@@ -740,6 +797,15 @@ class _SdcInterpreter:
 
     def _sdc_get_lib_cells(self, args: list[Any]) -> SdcCollection:
         patterns, use_re, nocase, _ = self._parse_query_args(args)
+        if not use_re and not nocase and patterns and all(
+            "*" not in p and "?" not in p for p in patterns
+        ):
+            return SdcCollection(
+                "lib_cell",
+                tuple(
+                    self._lib_cell_by_name[p] for p in patterns if p in self._lib_cell_by_name
+                ),
+            )
         s = self.db.strings
         lib = self.db.lib
         ids = [
@@ -980,8 +1046,11 @@ class _SdcInterpreter:
         while i < len(args):
             a = args[i]
             if a == "-clock":
-                clk_name = str(args[i + 1])
-                clk_id = self.clk_name_to_id.get(clk_name, INVALID_ID)
+                clk_arg = args[i + 1]
+                if isinstance(clk_arg, SdcCollection):
+                    clk_id = int(clk_arg.ids[0]) if clk_arg.ids else INVALID_ID
+                else:
+                    clk_id = self.clk_name_to_id.get(str(clk_arg), INVALID_ID)
                 i += 2
             elif a in ("-add_delay", "-clock_fall", "-network_latency_included"):
                 i += 1
@@ -1032,24 +1101,59 @@ class _SdcInterpreter:
         return self._compile_io_delay(args, is_output=True)
 
     def _sdc_set_ideal_network(self, args: list[Any]) -> str:
+        from collections import deque
+
         nl = self.db.netlist
         con = self.db.constraints
+        lib = self.db.lib
+        seed_nets: list[int] = []
         for a in args:
             if isinstance(a, str) and a.startswith("-"):
                 continue
             if isinstance(a, SdcCollection) and a.kind == "net":
-                for nid in a.ids:
-                    con.ideal_net_mask[nid] = 1
-                    nl.net_flags[nid] = int(nl.net_flags[nid]) | int(NetFlags.IDEAL)
-                    self.stats.ideal_nets += 1
+                seed_nets.extend(a.ids)
             else:
                 for pid in self._resolve_target_ids(a, "pin"):
                     nl.pin_flags[pid] = int(nl.pin_flags[pid]) | int(PinFlags.IDEAL)
                     nid = int(nl.pin_net_id[pid])
                     if nid != INVALID_ID:
-                        con.ideal_net_mask[nid] = 1
-                        nl.net_flags[nid] = int(nl.net_flags[nid]) | int(NetFlags.IDEAL)
-                        self.stats.ideal_nets += 1
+                        seed_nets.append(nid)
+
+        # Propagate ideal-network mask transitively through combinational gates
+        # (e.g. clock-gating cells in Encounter netlists) without crossing seq cells.
+        visited: set[int] = set()
+        queue: deque[int] = deque(seed_nets)
+        while queue:
+            nid = queue.popleft()
+            if nid in visited or nid == INVALID_ID or nid >= nl.num_nets:
+                continue
+            visited.add(nid)
+            con.ideal_net_mask[nid] = 1
+            nl.net_flags[nid] = int(nl.net_flags[nid]) | int(NetFlags.IDEAL)
+            self.stats.ideal_nets += 1
+            for lp in nl.net_loads_csr.row(nid):
+                lp_i = int(lp)
+                iid = int(nl.pin_inst_id[lp_i])
+                if iid == INVALID_ID or (int(nl.inst_flags[iid]) & int(InstFlags.SEQ)):
+                    continue
+                for op in nl.inst_pin_csr.row(iid):
+                    op_i = int(op)
+                    if int(nl.pin_dir[op_i]) == int(PinDir.OUTPUT):
+                        out_nid = int(nl.pin_net_id[op_i])
+                        if out_nid != INVALID_ID and out_nid not in visited:
+                            # Stop if fanout hits a non-clock data cone (check clock-pin reach).
+                            if any(
+                                (int(nl.pin_flags[int(p)]) & int(PinFlags.CLOCK))
+                                or (
+                                    int(nl.pin_lib_pin_id[int(p)]) != INVALID_ID
+                                    and (
+                                        int(lib.pin_flags[int(nl.pin_lib_pin_id[int(p)])])
+                                        & int(PinFlags.CLOCK)
+                                    )
+                                )
+                                for p in nl.net_loads_csr.row(out_nid)
+                            ):
+                                queue.append(out_nid)
         return ""
 
     def _sdc_set_case_analysis(self, args: list[Any]) -> str:
@@ -1236,6 +1340,25 @@ class _SdcInterpreter:
 
     def _sdc_set_load(self, args: list[Any]) -> str:
         _ = args
+        return ""
+
+    def _sdc_current_design(self, args: list[Any]) -> str:
+        _ = args
+        return ""
+
+    def _sdc_set_time_unit(self, args: list[Any]) -> str:
+        unit_map = {
+            "-seconds": "s",
+            "-milliseconds": "ms",
+            "-microseconds": "us",
+            "-nanoseconds": "ns",
+            "-picoseconds": "ps",
+            "-femtoseconds": "fs",
+        }
+        for a in args:
+            low = str(a).lower()
+            if low in unit_map:
+                self.units.time_unit = unit_map[low]
         return ""
 
     def _sdc_set_input_transition(self, args: list[Any]) -> str:

@@ -224,6 +224,9 @@ def link_design(db: DesignDB, *, area_mismatch_pct: float = 1.0) -> BindingRepor
                     continue
 
             lib_dir = int(lib.pin_dir[lpid])
+            lib_pflags = int(lib.pin_flags[lpid])
+            if lib_pflags:
+                nl.pin_flags[pid_i] = int(nl.pin_flags[pid_i]) | lib_pflags
             cur_dir = int(nl.pin_dir[pid_i])
             if cur_dir == int(PinDir.UNKNOWN) and lib_dir != int(PinDir.UNKNOWN):
                 nl.pin_dir[pid_i] = lib_dir
